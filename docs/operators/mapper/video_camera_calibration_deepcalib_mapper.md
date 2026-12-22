@@ -6,20 +6,77 @@ Compute the camera intrinsics and field of view (FOV) for a static camera using 
 
 Type 算子类型: **mapper**
 
-Tags 标签: gpu, video
+Tags 标签: cpu, gpu, video
 
 ## 🔧 Parameter Configuration 参数配置
 | name 参数名 | type 类型 | default 默认值 | desc 说明 |
 |--------|------|--------|------|
 | `model_path` | <class 'str'> | `'weights_10_0.02.h5'` | The path to the DeepCalib Regression model. |
-| `frame_num` | typing.Annotated[int, Gt(gt=0)] | `3` | The number of frames to be extracted uniformly from the video. If it's 1, only the middle frame will be extracted. If it's 2, only the first and the last frames will be extracted. If it's larger than 2, in addition to the first and the last frames, other frames will be extracted uniformly within the video duration. If "duration" > 0, frame_num is the number of frames per segment. |
-| `duration` | <class 'float'> | `0` | The duration of each segment in seconds. If 0, frames are extracted from the entire video. If duration > 0, the video is segmented into multiple segments based on duration, and frames are extracted from each segment. |
+| `frame_field` | str | `MetaKeys.video_frames` | Input field containing frame paths or encoded bytes grouped by video. |
+| `frame_batch_size` | int | `8` | Frames per inference batch. |
 | `tag_field_name` | <class 'str'> | `'camera_calibration_deepcalib_tags'` | The field name to store the tags. It's "camera_calibration_deepcalib_tags" in default. |
-| `frame_dir` | <class 'str'> | `DATA_JUICER_ASSETS_CACHE` | Output directory to save extracted frames. |
-| `if_output_info` | <class 'bool'> | `True` | Whether to save the camera parameters results to an JSON file. |
-| `output_info_dir` | <class 'str'> | `DATA_JUICER_ASSETS_CACHE` | Output directory for saving camera parameters. |
+| `accelerator` | str | `cuda` | Set to `cpu` to enable CPU inference. |
+| `backend` | str | `tensorflow` | `tensorflow` or `openvino` (CPU only). |
+| `precision` | str | `None` | OpenVINO only: `f32` if omitted, or `bf16` or `f16`. |
+| `inference_threads` | int | `None` | Positive OpenVINO CPU thread limit. Omit to let OpenVINO choose. |
 | `args` |  | `''` | extra args |
 | `kwargs` |  | `''` | extra args |
+
+## CPU inference
+
+When GPU capacity is limited, run DeepCalib on the CPU to reserve GPUs for other
+pipeline stages that require CUDA. You can also use this option on CPU-only workers.
+
+TensorFlow on CUDA remains the default. The mapper does not automatically switch to
+the CPU when GPUs are busy or unavailable. Set `accelerator: cpu` for TensorFlow CPU.
+To use OpenVINO on the CPU, also set `backend: openvino`.
+
+OpenVINO also needs TensorFlow/Keras to build the model and load the same H5 weights
+before conversion. Install the tested versions for OpenVINO CPU inference:
+
+```bash
+pip install tensorflow==2.20.0 openvino==2026.4.1
+```
+
+Extract frames first unless the input already contains them. This recipe uses FP32:
+
+```yaml
+process:
+- video_extract_frames_mapper:
+    frame_sampling_method: uniform
+    frame_num: 100
+    output_format: bytes
+    legacy_split_by_text_token: false
+- video_camera_calibration_deepcalib_mapper:
+    model_path: weights_10_0.02.h5
+    accelerator: cpu
+    backend: openvino
+    inference_threads: 32
+    frame_batch_size: 8
+```
+
+### Reference results
+
+These results compare CPU backends only. They do not measure speedup over CUDA.
+
+One worker on 32 physical cores of an Intel Xeon 6982P-C processed 100 JPEG frames
+from one video in batches of 8. TensorFlow used 32 intra-op threads and one inter-op
+thread; OpenVINO used 32 threads. Throughput is relative to TensorFlow CPU FP32,
+using the median of three passes after one warm-up per configuration. The measurement
+includes reading cached JPEG files, decoding, preprocessing, inference and assembling
+calibration results. It excludes frame extraction, model loading and compilation.
+
+| CPU backend | Relative throughput | P95 focal difference | P95 xi difference | P95 horizontal FOV (rad) | P95 vertical FOV (rad) |
+|---|---:|---:|---:|---:|---:|
+| TensorFlow FP32 | 1.00x | Reference | Reference | Reference | Reference |
+| OpenVINO `f32` | 2.52x | 0.000366% | 0.00000300 | 0.00000215 | 0.00000132 |
+| OpenVINO `bf16` | 3.73x | 2.674% | 0.04504 | 0.01568 | 0.00963 |
+| OpenVINO `f16` | 3.71x | 0.920% | 0.00514 | 0.00558 | 0.00345 |
+
+P95 is the 95th percentile of absolute per-frame differences from TensorFlow CPU,
+not ground-truth error. Focal differences are relative to each reference focal length.
+OpenVINO precision settings are hints. Actual execution and throughput depend on the
+CPU and runtime. Check calibration differences on your data before reducing precision.
 
 ## 📊 Effect demonstration 效果演示
 ### test

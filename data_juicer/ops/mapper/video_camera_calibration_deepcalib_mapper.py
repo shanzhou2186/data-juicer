@@ -26,6 +26,9 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         frame_field: str = MetaKeys.video_frames,
         tag_field_name: str = MetaKeys.camera_calibration_deepcalib_tags,
         frame_batch_size: int = 8,
+        backend: str = "tensorflow",
+        precision: str = None,
+        inference_threads: int = None,
         *args,
         **kwargs,
     ):
@@ -36,15 +39,27 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         :param frame_field: The field name where the video frames are stored.
         :param tag_field_name: The field name to store the tags. It's
             "camera_calibration_deepcalib_tags" in default.
-        :param frame_batch_size: Number of frames to batch together for GPU
-            inference. Larger values improve throughput but require more VRAM.
-            Default: 8.
+        :param frame_batch_size: Number of frames per inference batch. Default: 8.
+        :param backend: 'tensorflow' (default) or 'openvino' with accelerator='cpu'.
+        :param precision: OpenVINO CPU precision hint: 'f32' (default), 'bf16' or 'f16'.
+        :param inference_threads: Optional positive OpenVINO CPU thread limit.
         :param args: extra args
         :param kwargs: extra args
 
         """
 
         super().__init__(*args, **kwargs)
+
+        if backend not in ("tensorflow", "openvino"):
+            raise ValueError("backend must be 'tensorflow' or 'openvino'.")
+        if backend == "openvino" and self.accelerator != "cpu":
+            raise ValueError("OpenVINO requires accelerator='cpu'.")
+        if backend != "openvino" and (precision is not None or inference_threads is not None):
+            raise ValueError("precision and inference_threads require backend='openvino'.")
+        if precision is not None and precision not in ("f32", "bf16", "f16"):
+            raise ValueError("precision must be 'f32', 'bf16' or 'f16'.")
+        if inference_threads is not None and (type(inference_threads) is not int or inference_threads < 1):
+            raise ValueError("inference_threads must be a positive integer.")
 
         LazyLoader.check_packages(["tensorflow==2.20.0"])
         import keras
@@ -53,7 +68,14 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         self.keras = keras
         self.preprocess_input = preprocess_input
 
-        self.model_key = prepare_model(model_type="deepcalib", model_path=model_path)
+        self.model_key = prepare_model(
+            model_type="deepcalib",
+            model_path=model_path,
+            allow_cpu=self.accelerator == "cpu",
+            backend=backend,
+            precision=precision,
+            inference_threads=inference_threads,
+        )
         self.frame_field = frame_field
         self.tag_field_name = tag_field_name
         self.frame_batch_size = frame_batch_size

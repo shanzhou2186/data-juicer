@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import unittest
 import numpy as np
@@ -9,6 +10,43 @@ from data_juicer.utils.mm_utils import SpecialTokens
 from data_juicer.utils.constant import Fields, MetaKeys, CameraCalibrationKeys
 from data_juicer.utils.unittest_utils import DataJuicerTestCaseBase
 from data_juicer.utils.cache_utils import DATA_JUICER_ASSETS_CACHE
+from data_juicer.ops.common.deepcalib_func import OpenVINODeepCalib
+from data_juicer.utils.model_utils import prepare_deepcalib_model
+
+
+class DeepCalibBackendTest(unittest.TestCase):
+    def test_default_requires_cuda(self):
+        with self.assertRaisesRegex(ValueError, "CUDA device"):
+            prepare_deepcalib_model("unused.h5", device="cpu")
+
+    def test_invalid_options(self):
+        for options in [
+            {"backend": "unknown"},
+            {"backend": "openvino", "accelerator": "cuda"},
+            {"precision": "bf16"},
+            {"inference_threads": 2},
+            {"backend": "openvino", "accelerator": "cpu", "precision": "int8"},
+            {"backend": "openvino", "accelerator": "cpu", "inference_threads": 0},
+        ]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                VideoCameraCalibrationDeepcalibMapper(**options)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("tensorflow") and importlib.util.find_spec("openvino"),
+        "Requires TensorFlow and OpenVINO",
+    )
+    def test_openvino_output_order_and_tail_batch(self):
+        import tensorflow as tf
+
+        inputs = tf.keras.Input((299, 299, 3))
+        pooled = tf.keras.layers.GlobalAveragePooling2D()(inputs)
+        model = tf.keras.Model(inputs, [pooled[:, :1], pooled[:, 1:2]])
+        adapter = OpenVINODeepCalib(model, "f32", 2)
+        for size in (2, 1):
+            images = np.broadcast_to([0.5, 0.25, 0.0], (size, 299, 299, 3))
+            focal, distortion = adapter.predict(images)
+            np.testing.assert_allclose(focal, np.full((size, 1), 0.5))
+            np.testing.assert_allclose(distortion, np.full((size, 1), 0.25))
 
 
 class VideoCameraCalibrationDeepcalibMapperTest(DataJuicerTestCaseBase):
