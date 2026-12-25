@@ -1,0 +1,5 @@
+# Install into the benchmark environment after installing CPU PyTorch,
+# matching torchvision, and OpenVINO.
+einops==0.8.2
+huggingface_hub
+safetensors

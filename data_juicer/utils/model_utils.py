@@ -732,13 +732,25 @@ def prepare_api_model(
     return (client, processor)
 
 
-def prepare_deepcalib_model(model_path, **model_params):
+def prepare_deepcalib_model(
+    model_path, allow_cpu=False, backend="tensorflow", precision="f32", inference_threads=None,
+    profile=False, **model_params
+):
 
     device = model_params.pop("device", None)
-    if device is None or device == "cpu":
+    if backend not in ("tensorflow", "openvino") or precision not in ("f32", "f16", "bf16"):
+        raise ValueError("DeepCalib requires backend tensorflow/openvino and precision f32/f16/bf16.")
+    if backend == "tensorflow" and precision != "f32":
+        raise ValueError("Use the OpenVINO backend for explicit BF16/FP16 DeepCalib inference.")
+    if device is None or (device == "cpu" and not allow_cpu):
         raise ValueError("CUDA device must be specified for deepcalib model.")
+    if backend == "openvino" and device != "cpu":
+        raise ValueError("DeepCalib OpenVINO requires CPU execution.")
+    if inference_threads is not None and inference_threads < 1:
+        raise ValueError("inference_threads must be positive.")
 
-    device = device.replace("cuda", "/gpu")
+    cpu = device == "cpu"
+    device = "/CPU:0" if cpu else device.replace("cuda", "/gpu")
 
     if not os.path.exists(model_path):
         LazyLoader.check_packages(["gdown"])
@@ -766,13 +778,18 @@ def prepare_deepcalib_model(model_path, **model_params):
     from keras.layers import Dense, Flatten, Input
     from keras.models import Model
 
-    gpus = tf.config.list_physical_devices("GPU")
-    tf.config.set_visible_devices(gpus[int(device.split(":")[-1])], "GPU")
-    tf.config.experimental.set_memory_growth(gpus[int(device.split(":")[-1])], True)
+    if cpu:
+        tf.config.set_visible_devices([], "GPU")
+    else:
+        gpus = tf.config.list_physical_devices("GPU")
+        tf.config.set_visible_devices(gpus[int(device.split(":")[-1])], "GPU")
+        tf.config.experimental.set_memory_growth(gpus[int(device.split(":")[-1])], True)
     with tf.device(device):
         input_shape = (299, 299, 3)
         main_input = Input(shape=input_shape, dtype="float32", name="main_input")
-        phi_model = InceptionV3(weights="imagenet", include_top=False, input_tensor=main_input, input_shape=input_shape)
+        phi_model = InceptionV3(
+            weights=None if cpu else "imagenet", include_top=False, input_tensor=main_input, input_shape=input_shape
+        )
         phi_features = phi_model.output
         phi_flattened = Flatten(name="phi-flattened")(phi_features)
         final_output_focal = Dense(1, activation="sigmoid", name="output_focal")(phi_flattened)
@@ -784,6 +801,10 @@ def prepare_deepcalib_model(model_path, **model_params):
         model = Model(inputs=main_input, outputs=[final_output_focal, final_output_distortion])
         model.load_weights(model_path)
 
+    if backend == "openvino":
+        from data_juicer.ops.common.deepcalib_func import OpenVINODeepCalib
+
+        return OpenVINODeepCalib(model, precision, inference_threads, profile=profile)
     return model
 
 

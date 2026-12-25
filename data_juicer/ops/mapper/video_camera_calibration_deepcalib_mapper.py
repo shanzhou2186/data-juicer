@@ -26,6 +26,11 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         frame_field: str = MetaKeys.video_frames,
         tag_field_name: str = MetaKeys.camera_calibration_deepcalib_tags,
         frame_batch_size: int = 8,
+        allow_cpu: bool = False,
+        backend: str = "tensorflow",
+        precision: str = "f32",
+        inference_threads: int = None,
+        profile: bool = False,
         *args,
         **kwargs,
     ):
@@ -39,11 +44,22 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         :param frame_batch_size: Number of frames to batch together for GPU
             inference. Larger values improve throughput but require more VRAM.
             Default: 8.
+        :param allow_cpu: Explicitly allow CPU inference; default preserves the CUDA requirement.
+        :param backend: TensorFlow or OpenVINO CPU execution.
+        :param precision: f32, or f16/bf16 with OpenVINO.
+        :param inference_threads: Optional OpenVINO CPU thread count.
+        :param profile: Enable OpenVINO diagnostic profiling (adds timing overhead).
         :param args: extra args
         :param kwargs: extra args
 
         """
 
+        if frame_batch_size < 1:
+            raise ValueError("frame_batch_size must be positive.")
+        if allow_cpu:
+            if kwargs.get("accelerator", "cpu") != "cpu":
+                raise ValueError("allow_cpu requires accelerator='cpu'.")
+            kwargs["accelerator"] = "cpu"
         super().__init__(*args, **kwargs)
 
         LazyLoader.check_packages(["tensorflow==2.20.0"])
@@ -53,7 +69,11 @@ class VideoCameraCalibrationDeepcalibMapper(Mapper):
         self.keras = keras
         self.preprocess_input = preprocess_input
 
-        self.model_key = prepare_model(model_type="deepcalib", model_path=model_path)
+        self.model_key = prepare_model(
+            model_type="deepcalib", model_path=model_path, allow_cpu=allow_cpu,
+            backend=backend, precision=precision, inference_threads=inference_threads,
+            profile=profile,
+        )
         self.frame_field = frame_field
         self.tag_field_name = tag_field_name
         self.frame_batch_size = frame_batch_size

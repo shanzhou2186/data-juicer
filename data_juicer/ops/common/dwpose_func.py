@@ -1,6 +1,8 @@
 # Adapted from https://github.com/IDEA-Research/DWPose.git
 
+import json
 import math
+import os
 from typing import List, Tuple
 
 import numpy as np
@@ -15,12 +17,60 @@ matplotlib = LazyLoader("matplotlib")
 
 class Wholebody:
     def __init__(self, onnx_det, onnx_pose, device):
+        backend = os.getenv("DJ_DWPOSE_BACKEND", "onnxruntime")
+        if backend not in ("onnxruntime", "openvino"):
+            raise ValueError("DJ_DWPOSE_BACKEND must be 'onnxruntime' or 'openvino'.")
         providers = ["CPUExecutionProvider"] if device == "cpu" else ["CUDAExecutionProvider"]
+        session_options = onnxruntime.SessionOptions()
+        intra_op_threads = os.getenv("DJ_DWPOSE_ONNX_INTRA_OP_THREADS")
+        if intra_op_threads is not None:
+            try:
+                intra_op_threads = int(intra_op_threads)
+            except ValueError as exc:
+                raise ValueError("DJ_DWPOSE_ONNX_INTRA_OP_THREADS must be a positive integer.") from exc
+            if intra_op_threads < 1:
+                raise ValueError("DJ_DWPOSE_ONNX_INTRA_OP_THREADS must be a positive integer.")
+            session_options.intra_op_num_threads = intra_op_threads
+        if backend == "openvino":
+            if device != "cpu":
+                raise ValueError("The DWPose OpenVINO benchmark backend requires device='cpu'.")
+            import onnxruntime_ep_openvino as openvino_ep
+
+            if not any(d.ep_name == openvino_ep.get_ep_name() for d in onnxruntime.get_ep_devices()):
+                onnxruntime.register_execution_provider_library("openvino_ep", openvino_ep.get_library_path())
+            devices = [
+                d for d in onnxruntime.get_ep_devices()
+                if d.ep_name == openvino_ep.get_ep_name() and d.ep_metadata.get("ov_device") == "CPU"
+            ]
+            if not devices:
+                raise RuntimeError("The OpenVINO plugin did not expose a CPU device.")
+            precision = os.getenv("DJ_DWPOSE_OPENVINO_PRECISION", "bf16")
+            if precision not in ("bf16", "f32"):
+                raise ValueError("DJ_DWPOSE_OPENVINO_PRECISION must be 'bf16' or 'f32'.")
+            config = {
+                "INFERENCE_PRECISION_HINT": precision,
+                "PERFORMANCE_HINT": "LATENCY",
+                "NUM_STREAMS": "1",
+                "ENABLE_CPU_PINNING": "NO",
+            }
+            if intra_op_threads is not None:
+                config["INFERENCE_NUM_THREADS"] = str(intra_op_threads)
+            session_options.add_provider_for_devices(devices, {"load_config": json.dumps({"CPU": config})})
         # onnx_det = 'annotator/ckpts/yolox_l.onnx'
         # onnx_pose = 'annotator/ckpts/dw-ll_ucoco_384.onnx'
 
-        self.session_det = onnxruntime.InferenceSession(path_or_bytes=onnx_det, providers=providers)
-        self.session_pose = onnxruntime.InferenceSession(path_or_bytes=onnx_pose, providers=providers)
+        session_providers = None if backend == "openvino" else providers
+        self.session_det = onnxruntime.InferenceSession(
+            path_or_bytes=onnx_det, providers=session_providers, sess_options=session_options
+        )
+        self.session_pose = onnxruntime.InferenceSession(
+            path_or_bytes=onnx_pose, providers=session_providers, sess_options=session_options
+        )
+        if backend == "openvino":
+            for session in (self.session_det, self.session_pose):
+                session.disable_fallback()
+                if openvino_ep.get_ep_name() not in session.get_providers():
+                    raise RuntimeError("OpenVINO session creation fell back to another execution provider.")
 
     def __call__(self, oriImg):
         det_result = inference_detector(self.session_det, oriImg)

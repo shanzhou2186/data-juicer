@@ -1,0 +1,811 @@
+diff --git a/tests/ops/mapper/test_moge_benchmark.py b/tests/ops/mapper/test_moge_benchmark.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..db155e211cf12035450e84616e1793489ed1de74
+--- /dev/null
++++ b/tests/ops/mapper/test_moge_benchmark.py
+@@ -0,0 +1,208 @@
++import copy
++import importlib.util
++import json
++from pathlib import Path
++import tempfile
++import unittest
++
++import numpy as np
++import torch
++
++from data_juicer.ops.mapper.video_camera_calibration_moge_mapper import VideoCameraCalibrationMogeMapper
++from data_juicer.utils.constant import Fields, MetaKeys
++from tools.benchmark.moge_backend import MoGeCPU
++from tools.benchmark.moge_benchmark import load_frames, measure, validate_results
++from tools.benchmark.moge_compare import compare_geometry
++from data_juicer.utils.constant import CameraCalibrationKeys
++
++
++class TinyMoGe(torch.nn.Module):
++    """Small two-path model to verify adapters without downloading MoGe."""
++
++    def __init__(self):
++        super().__init__()
++        self.conv = torch.nn.Conv2d(3, 3, 1)
++        self.num_tokens_range = [1, 2]
++        self.fp16_requests = []
++        self.forward_dtypes = []
++        self.batches = []
++
++    def forward(self, image, num_tokens):
++        points = self.conv(image).permute(0, 2, 3, 1)
++        self.forward_dtypes.append(points.dtype)
++        return {"points": points, "mask": image[:, 0] * 0 + 1}
++
++    @torch.inference_mode()
++    def infer(self, images, use_fp16=True):
++        self.fp16_requests.append(use_fp16)
++        self.batches.append(len(images))
++        # Mirror the original infer(): FP16 autocast around the forward pass.
++        with torch.autocast("cpu", dtype=torch.float16, enabled=use_fp16):
++            output = self.forward(images, num_tokens=2)
++        points = output["points"].float()
++        return {"points": points, "depth": points[..., 2],
++                "mask": output["mask"] > 0.5,
++                "intrinsics": torch.eye(3).unsqueeze(0).repeat(len(images), 1, 1)}
++
++
++class MoGeBenchmarkTest(unittest.TestCase):
++    def test_geometry_comparison_ignores_invalid_pixels(self):
++        with tempfile.TemporaryDirectory() as temporary:
++            root = Path(temporary)
++            tags = []
++            for name, mask, depth in (
++                ("reference", [[True, True], [False, False]], 2.0),
++                ("candidate", [[True, False], [True, False]], 3.0),
++            ):
++                mask = np.array(mask)
++                depths = np.where(mask, depth, np.inf)
++                points = np.stack([np.zeros((2, 2)), np.zeros((2, 2)), depths], axis=-1)
++                tag = {}
++                for key, array in (("mask", mask), ("depth", depths), ("points", points)):
++                    path = root / f"{name}_{key}.npy"
++                    np.save(path, array)
++                    tag[key] = [str(path)]
++                tags.append(tag)
++            summary = compare_geometry([tags[0]], [tags[1]], CameraCalibrationKeys)
++            self.assertEqual(summary["mask_agreement_percent"], 50)
++            self.assertAlmostEqual(summary["valid_mask_iou_percent"], 100 / 3)
++            self.assertEqual(summary["depth_mean_relative_change_percent"], 50)
++            self.assertEqual(
++                summary["point_mean_displacement_relative_to_reference_camera_distance_percent"], 50
++            )
++
++    def test_reduced_precision_preserves_upstream_fp32_output_projection(self):
++        class Projection(torch.nn.Module):
++            def __init__(self):
++                super().__init__()
++                self.fp32_output_projection = True
++                self.output_blocks = torch.nn.ModuleList([torch.nn.Conv2d(3, 3, 1)])
++
++            def forward(self, image):
++                with torch.autocast("cpu", enabled=False):
++                    return self.output_blocks[0](image)
++
++        class WithProjection(TinyMoGe):
++            def __init__(self):
++                super().__init__()
++                self.projection = Projection()
++
++            def forward(self, image, num_tokens):
++                features = self.conv(image)
++                self.forward_dtypes.append(features.dtype)
++                points = self.projection(features).permute(0, 2, 3, 1)
++                return {"points": points, "mask": image[:, 0] * 0 + 1}
++
++        for precision, forward_dtype in (("bf16", torch.bfloat16), ("f16", torch.float16)):
++            network = WithProjection()
++            model = MoGeCPU(network, "torch", precision, 1, (4, 6), [1])
++            output = model.infer(torch.zeros(1, 3, 4, 6))
++            self.assertEqual(network.forward_dtypes, [forward_dtype])
++            self.assertEqual(output["points"].dtype, torch.float32)
++            self.assertEqual(len(model.fp32_projection_hooks), 1)
++
++    def test_torch_precision_controls_implicit_fp16(self):
++        for precision, expected, fp16_request in (
++            ("f32", torch.float32, False),
++            ("bf16", torch.bfloat16, False),
++            # The original infer() default keeps its own FP16 autocast.
++            ("f16", torch.float16, True),
++        ):
++            network = TinyMoGe()
++            model = MoGeCPU(network, "torch", precision, 1, (4, 6), [2, 1])
++            output = model.infer(torch.zeros(2, 3, 4, 6))
++            self.assertEqual(network.fp16_requests, [fp16_request])
++            self.assertEqual(network.forward_dtypes, [expected])
++            self.assertEqual(output["points"].dtype, torch.float32)
++            self.assertFalse(network.training)
++
++    def test_original_mapper_fresh_metadata_batches_and_output_arrays(self):
++        torch.set_num_threads(1)
++        with tempfile.TemporaryDirectory() as temporary:
++            output_dir = Path(temporary)
++            network = TinyMoGe()
++            model = MoGeCPU(network, "torch", "f32", 1, (4, 6), [2, 1])
++            op = VideoCameraCalibrationMogeMapper(
++                accelerator="cpu", frame_batch_size=2, save_dir=temporary,
++                model_path="not-loaded.pt", num_proc=None, auto_op_parallelism=False,
++            )
++            op._decode_frame = lambda frame, device: (torch.zeros(3, 4, 6), 4, 6)
++            samples = [{"videos": ["fixture.mp4"], MetaKeys.video_frames: [["a", "b", "c"]],
++                        Fields.meta: {op.tag_field_name: [{"intrinsics": ["stale"]}]}}]
++            original = copy.deepcopy(samples)
++            rounds, results = measure(op, samples, model, output_dir, repeats=2, warmup=1)
++            self.assertEqual(network.batches, [2, 1] * 3)
++            self.assertEqual(samples, original)
++            self.assertEqual(len(list(output_dir.rglob("*.npy"))), 9)
++            validate_results(results, op, samples)
++            for row in rounds:
++                self.assertAlmostEqual(row["infer_total"],
++                                       row["neural_forward"] + row["geometry_and_infer_overhead"])
++                self.assertAlmostEqual(row["seconds"], sum(row[key] for key in
++                    ("decode_preprocess", "infer_total", "save_arrays", "other_including_postprocess")))
++            mask_path = results[0][Fields.meta][op.tag_field_name][0]["mask"][0]
++            np.save(mask_path, np.zeros((4, 6), dtype=bool))
++            with self.assertRaisesRegex(RuntimeError, "no valid geometry"):
++                validate_results(results, op, samples)
++
++    def test_fixed_cache_requires_existing_distinct_100_frames(self):
++        with tempfile.TemporaryDirectory() as temporary:
++            root = Path(temporary)
++            frames = []
++            for index in range(100):
++                path = root / f"{index}.jpg"
++                path.write_bytes(str(index).encode())
++                frames.append(str(path))
++            manifest = {"samples": [{"videos": ["fixture.mp4"], MetaKeys.video_frames: [frames]}]}
++            (root / "manifest.json").write_text(json.dumps(manifest))
++            samples, hashes = load_frames(root)
++            self.assertEqual(len(hashes), 100)
++            self.assertEqual(samples, manifest["samples"])
++            Path(frames[0]).unlink()
++            with self.assertRaises(FileNotFoundError):
++                load_frames(root)
++            manifest["samples"][0][MetaKeys.video_frames][0] = [frames[1]] * 100
++            (root / "manifest.json").write_text(json.dumps(manifest))
++            with self.assertRaisesRegex(ValueError, "100 distinct"):
++                load_frames(root)
++
++    def test_relocated_cache_resolves_absolute_and_relative_frames(self):
++        with tempfile.TemporaryDirectory() as temporary:
++            cache = Path(temporary) / "copied_cache"
++            directory = cache / "fixture"
++            directory.mkdir(parents=True)
++            expected = []
++            for index in range(100):
++                frame = directory / f"frame_{index}.jpg"
++                frame.write_bytes(str(index).encode())
++                expected.append(str(frame))
++            for relative in (False, True):
++                with self.subTest(relative=relative):
++                    frames = [
++                        str(Path("fixture") / Path(frame).name) if relative
++                        else str(Path(temporary) / "old_cache" / "fixture" / Path(frame).name)
++                        for frame in expected
++                    ]
++                    manifest = {"samples": [{"videos": ["fixture.mp4"], MetaKeys.video_frames: [frames]}]}
++                    (cache / "manifest.json").write_text(json.dumps(manifest))
++                    samples, hashes = load_frames(cache)
++                    self.assertEqual(samples[0][MetaKeys.video_frames], [expected])
++                    self.assertEqual(set(hashes), set(expected))
++
++    @unittest.skipUnless(importlib.util.find_spec("openvino"), "Requires isolated OpenVINO benchmark environment")
++    def test_openvino_keeps_heads_order_full_and_tail_batch(self):
++        network = TinyMoGe().eval()
++        torch.manual_seed(7)
++        images = torch.randn(3, 3, 4, 6)
++        with torch.inference_mode():
++            expected = network.infer(images, use_fp16=False)
++        model = MoGeCPU(network, "openvino", "f32", 1, (4, 6), [3, 1], profile=True)
++        for batch in (3, 1):
++            output = model.infer(images[:batch])
++            for key in expected:
++                torch.testing.assert_close(output[key], expected[key][:batch], rtol=1e-5, atol=1e-6)
++        self.assertTrue(model.execution_profile())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/benchmark/moge_backend.py b/tools/benchmark/moge_backend.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b45a96669d3d97bc48272e3eed1a854e20948d
+--- /dev/null
++++ b/tools/benchmark/moge_backend.py
+@@ -0,0 +1,107 @@
++"""CPU forward adapters; preserve MoGe's original FP32 geometric postprocessing."""
++
++import contextlib
++import types
++
++import numpy as np
++import torch
++
++
++class MoGeCPU:
++    def __init__(self, model, backend, precision, threads, image_shape, batch_sizes, profile=False):
++        if backend not in ("torch", "openvino") or precision not in ("f32", "f16", "bf16"):
++            raise ValueError("Expected torch/openvino backend and f32/f16/bf16 precision.")
++        if profile and backend != "openvino":
++            raise ValueError("Kernel profiling requires OpenVINO.")
++        self.model = model.cpu().float().eval()
++        self.backend = backend
++        self.precision = precision
++        self.num_tokens = model.num_tokens_range[1]
++        self.requests = {}
++        self.compiled = {}
++        self.last_shape = None
++        original_forward = self.model.forward
++        self.fp32_projection_hooks = []
++        if backend == "torch" and precision in ("f16", "bf16"):
++            # MoGe keeps these heads FP32 via a nested autocast; CPU disables that
++            # FP32 autocast, so cast the reduced-precision inputs back explicitly.
++            for module in self.model.modules():
++                if getattr(module, "fp32_output_projection", False):
++                    for projection in module.output_blocks:
++                        self.fp32_projection_hooks.append(projection.register_forward_pre_hook(
++                            lambda layer, inputs: tuple(value.float() for value in inputs)
++                        ))
++        if backend == "openvino":
++            import openvino as ov
++
++            class Forward(torch.nn.Module):
++                def __init__(self, network, tokens):
++                    super().__init__()
++                    self.network = network
++                    self.tokens = tokens
++
++                def forward(self, image):
++                    output = self.network(image, num_tokens=self.tokens)
++                    return tuple(output[key] for key in keys)
++
++            # Keep all existing heads, including optional normal/metric-scale heads.
++            with torch.no_grad():
++                example = torch.zeros((1, 3, *image_shape))
++                keys = tuple(original_forward(example, num_tokens=self.num_tokens))
++            self.output_keys = keys
++            wrapped = Forward(self.model, self.num_tokens).eval()
++            converted = ov.convert_model(wrapped, example_input=example)
++            core = ov.Core()
++            config = {
++                "INFERENCE_PRECISION_HINT": precision,
++                "INFERENCE_NUM_THREADS": threads,
++                "NUM_STREAMS": 1,
++                "PERFORMANCE_HINT": "LATENCY",
++                "ENABLE_CPU_PINNING": False,
++                "PERF_COUNT": profile,
++            }
++            # Compile both full and tail batch before timing; spatial size is fixed.
++            for batch in sorted(set(batch_sizes)):
++                graph = converted.clone()
++                shape = (batch, 3, *image_shape)
++                graph.reshape({graph.input(0): shape})
++                self.compiled[batch] = core.compile_model(graph, "CPU", config)
++                self.requests[batch] = self.compiled[batch].create_infer_request()
++
++        def forward(network, image, num_tokens):
++            if num_tokens != self.num_tokens:
++                raise ValueError("Adapter was prepared for the default maximum token count.")
++            if self.backend == "torch":
++                if self.precision == "bf16":
++                    context = torch.autocast("cpu", dtype=torch.bfloat16)
++                else:
++                    # f32 runs plain; f16 reuses the FP16 autocast opened by the
++                    # original infer(use_fp16=True) default.
++                    context = contextlib.nullcontext()
++                with context:
++                    return original_forward(image, num_tokens=num_tokens)
++            batch = image.shape[0]
++            if batch not in self.requests:
++                raise ValueError(f"Unprepared OpenVINO batch size: {batch}")
++            self.last_shape = batch
++            output = self.requests[batch].infer({0: image.contiguous().numpy()})
++            return {
++                key: torch.from_numpy(np.array(output[self.compiled[batch].output(index)], copy=True))
++                for index, key in enumerate(self.output_keys)
++            }
++
++        self.model.forward = types.MethodType(forward, self.model)
++
++    def infer(self, images):
++        # MoGe infer() enables FP16 by default, including on CPU; torch/f16 keeps
++        # that original default while every other mode disables it explicitly.
++        return self.model.infer(images, use_fp16=self.backend == "torch" and self.precision == "f16")
++
++    def execution_profile(self):
++        if self.backend != "openvino" or self.last_shape is None:
++            raise RuntimeError("Run OpenVINO inference before requesting its kernel profile.")
++        return [
++            {"node": item.node_name, "type": item.node_type, "kernel": item.exec_type,
++             "status": str(item.status)}
++            for item in self.requests[self.last_shape].profiling_info
++        ]
+diff --git a/tools/benchmark/moge_benchmark.py b/tools/benchmark/moge_benchmark.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6ffe16e51a488a49eb9d15d9e690dfc0608ef5d
+--- /dev/null
++++ b/tools/benchmark/moge_benchmark.py
+@@ -0,0 +1,232 @@
++"""Benchmark original MoGe mapper on the fixed 100-frame cache, without extraction."""
++
++import argparse
++from contextlib import ExitStack
++import hashlib
++import json
++import os
++from pathlib import Path
++import statistics
++import tempfile
++import time
++from unittest.mock import patch
++
++from tools.benchmark.deepcalib_benchmark import check_thread_affinity, resolve_cached_frames, select_cpus
++
++
++def load_frames(cache):
++    from data_juicer.utils.constant import MetaKeys
++
++    manifest_path = cache / "manifest.json"
++    manifest = resolve_cached_frames(json.loads(manifest_path.read_text()), cache)
++    paths = [Path(frame) for sample in manifest["samples"]
++             for group in sample[MetaKeys.video_frames] for frame in group]
++    if len(paths) != 100 or len(set(paths)) != 100:
++        raise ValueError("This benchmark requires exactly 100 distinct cached frames.")
++    hashes = {}
++    for path in paths:
++        if not path.is_file():
++            raise FileNotFoundError(path)
++        hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
++    return manifest["samples"], hashes
++
++
++def validate_results(results, op, samples):
++    import numpy as np
++    from data_juicer.utils.constant import CameraCalibrationKeys as Keys, Fields
++
++    for result, sample in zip(results, samples):
++        tags = result[Fields.meta][op.tag_field_name]
++        if len(tags) != len(sample[op.frame_field]):
++            raise RuntimeError("Missing video calibration results.")
++        for frames, video_tags in zip(sample[op.frame_field], tags):
++            for key, values in video_tags.items():
++                if len(values) != len(frames):
++                    raise RuntimeError(f"Missing per-frame output: {key}")
++            for key in (Keys.intrinsics, Keys.hfov, Keys.vfov):
++                if key not in video_tags or not np.isfinite(np.asarray(video_tags[key])).all():
++                    raise RuntimeError(f"Missing or nonfinite calibration: {key}")
++            if op.output_depth:
++                for depth_path, points_path, mask_path in zip(
++                    video_tags[Keys.depth], video_tags[Keys.points], video_tags[Keys.mask]
++                ):
++                    depth, points, mask = (np.load(p, mmap_mode="r") for p in (depth_path, points_path, mask_path))
++                    if mask.dtype != np.bool_ or depth.shape != mask.shape or points.shape != (*mask.shape, 3):
++                        raise RuntimeError("Incorrect depth/points/mask shapes.")
++                    if not mask.any():
++                        raise RuntimeError("Model produced no valid geometry pixels.")
++                    # Original infer() deliberately fills invalid pixels with infinity.
++                    if not np.isfinite(depth[mask]).all() or not np.isfinite(points[mask]).all():
++                        raise RuntimeError("Nonfinite geometry in valid pixels.")
++
++
++def measure(op, samples, model, output_dir, repeats, warmup):
++    from data_juicer.utils.constant import Fields
++
++    def process():
++        return [op.process_single({**sample, Fields.meta: {}}) for sample in samples]
++
++    rounds = []
++    results = None
++    module = "data_juicer.ops.mapper.video_camera_calibration_moge_mapper"
++    with patch(f"{module}.get_model", return_value=model):
++        with tempfile.TemporaryDirectory(prefix="moge-warmup-", dir=output_dir) as temporary:
++            op.save_dir = temporary
++            for _ in range(warmup):
++                # Do not accumulate warmup arrays on disk.
++                for path in Path(temporary).glob("*.npy"):
++                    path.unlink()
++                validate_results(process(), op, samples)
++        for index in range(repeats):
++            stages = {"decode_preprocess": 0.0, "infer_total": 0.0, "neural_forward": 0.0, "save_arrays": 0.0}
++
++            def timed(name, function):
++                def wrapped(*args, **kwargs):
++                    start = time.perf_counter()
++                    try:
++                        return function(*args, **kwargs)
++                    finally:
++                        stages[name] += time.perf_counter() - start
++                return wrapped
++
++            with ExitStack() as stack:
++                if index == repeats - 1:
++                    array_dir = output_dir / "arrays"
++                    array_dir.mkdir(exist_ok=False)
++                else:
++                    array_dir = Path(stack.enter_context(
++                        tempfile.TemporaryDirectory(prefix="moge-round-", dir=output_dir)
++                    ))
++                op.save_dir = str(array_dir.resolve())
++                for owner, attribute, stage in (
++                    (op, "_decode_frame", "decode_preprocess"),
++                    (model, "infer", "infer_total"),
++                    (model.model, "forward", "neural_forward"),
++                    (op, "_save_numpy", "save_arrays"),
++                ):
++                    stack.enter_context(patch.object(owner, attribute, timed(stage, getattr(owner, attribute))))
++                start = time.perf_counter()
++                results = process()
++                seconds = time.perf_counter() - start
++                validate_results(results, op, samples)
++            stages["geometry_and_infer_overhead"] = stages["infer_total"] - stages["neural_forward"]
++            stages["other_including_postprocess"] = (
++                seconds - stages["decode_preprocess"] - stages["infer_total"] - stages["save_arrays"]
++            )
++            rounds.append({"seconds": seconds, **stages})
++            print(f"ROUND {index + 1}/{repeats}: {seconds:.6f}s", flush=True)
++    return rounds, results
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--frame-cache", type=Path, default=Path("outputs/deepcalib_case001_frames_100"))
++    parser.add_argument("--weights", type=Path, default=Path("outputs/moge_models/model.pt"))
++    parser.add_argument("--output-dir", type=Path, required=True, help="New directory for report and final arrays.")
++    parser.add_argument("--backend", choices=("torch", "openvino"), required=True)
++    parser.add_argument("--precision", choices=("f32", "f16", "bf16"), required=True)
++    parser.add_argument("--cores", type=int, default=8)
++    parser.add_argument("--batch-size", type=int, default=8)
++    parser.add_argument("--warmup", type=int, default=1)
++    parser.add_argument("--repeats", type=int, default=3)
++    parser.add_argument("--profile-kernels", action="store_true", help="OpenVINO diagnostic only; changes timing.")
++    parser.add_argument("--diagnostic-only", action="store_true", help="Run one frame for AMX evidence, not performance.")
++    parser.add_argument("--disable-amx", action="store_true")
++    args = parser.parse_args(argv)
++    if min(args.cores, args.batch_size, args.warmup, args.repeats) < 1:
++        parser.error("cores, batch-size, warmup and repeats must be positive.")
++    if args.profile_kernels and args.backend != "openvino":
++        parser.error("--profile-kernels requires OpenVINO.")
++    if not args.weights.is_file():
++        parser.error("--weights must be the existing original MoGe model.pt checkpoint.")
++    if args.output_dir.exists():
++        parser.error("--output-dir must not exist; reports and arrays are never overwritten.")
++    cpus = select_cpus(args.cores)
++    os.sched_setaffinity(0, cpus)
++    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
++    os.environ["OMP_NUM_THREADS"] = str(args.cores)
++    os.environ["OPENBLAS_NUM_THREADS"] = "1"
++    if args.disable_amx:
++        for name in ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA"):
++            os.environ[name] = "AVX512_CORE_BF16"
++
++    import cv2
++    import torch
++    from moge.model.v2 import MoGeModel
++    from data_juicer.ops.mapper.video_camera_calibration_moge_mapper import VideoCameraCalibrationMogeMapper
++    from data_juicer.utils.constant import MetaKeys
++    from tools.benchmark.moge_backend import MoGeCPU
++
++    torch.set_num_threads(args.cores)
++    torch.set_num_interop_threads(1)
++    # Avoid silently using reduced precision for the FP32 baseline.
++    torch.set_float32_matmul_precision("highest")
++    cv2.setNumThreads(1)
++    preparation = time.perf_counter()
++    samples, hashes = load_frames(args.frame_cache.resolve())
++    dimensions = set()
++    for path in hashes:
++        image = cv2.imread(path)
++        if image is None:
++            raise ValueError(f"Cannot decode cached image: {path}")
++        dimensions.add(image.shape[:2])
++    if len(dimensions) != 1:
++        raise ValueError("This fixed-shape comparison requires all frames to share one resolution.")
++    image_shape = dimensions.pop()
++    if args.diagnostic_only:
++        sample = samples[0]
++        samples = [{**sample, MetaKeys.video_frames: [[sample[MetaKeys.video_frames][0][0]]]}]
++        batch_sizes = [1]
++    else:
++        batch_sizes = []
++        for sample in samples:
++            for group in sample[MetaKeys.video_frames]:
++                batch_sizes.extend(min(args.batch_size, len(group) - i)
++                                   for i in range(0, len(group), args.batch_size))
++    preparation = time.perf_counter() - preparation
++    load_start = time.perf_counter()
++    network = MoGeModel.from_pretrained(args.weights.resolve())
++    model = MoGeCPU(network, args.backend, args.precision, args.cores, image_shape, batch_sizes,
++                    profile=args.profile_kernels)
++    load_seconds = time.perf_counter() - load_start
++    args.output_dir.mkdir(parents=True, exist_ok=False)
++    op = VideoCameraCalibrationMogeMapper(
++        model_path=str(args.weights.resolve()), accelerator="cpu", frame_batch_size=args.batch_size,
++        save_dir=str(args.output_dir.resolve()), num_proc=None, auto_op_parallelism=False,
++    )
++    rounds, results = measure(op, samples, model, args.output_dir, args.repeats, args.warmup)
++    thread_cpus = check_thread_affinity(set(cpus))
++    frames = sum(len(group) for sample in samples for group in sample[op.frame_field])
++    seconds = statistics.median(row["seconds"] for row in rounds)
++    report = {
++        "backend": args.backend, "precision": args.precision, "physical_cores": args.cores,
++        "cpu_affinity": cpus, "thread_allowed_cpus_after_run": thread_cpus, "workers": 1,
++        "frames": frames, "image_shape": image_shape, "num_tokens": model.num_tokens,
++        "batch_size": args.batch_size, "warmup_passes": args.warmup, "rounds": rounds,
++        "median_seconds": seconds, "frames_per_second": frames / seconds,
++        "amortized_ms_per_frame": seconds * 1000 / frames,
++        "preparation_seconds_excluded": preparation, "model_load_seconds_excluded": load_seconds,
++        "diagnostic_only": args.diagnostic_only, "profiling_enabled": args.profile_kernels,
++        "disable_amx_requested": args.disable_amx, "torch_version": torch.__version__,
++        "isa_environment": {key: os.environ.get(key) for key in
++                            ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA", "ONEDNN_VERBOSE", "DNNL_VERBOSE")},
++        "weights_sha256": hashlib.sha256(args.weights.read_bytes()).hexdigest(),
++        "frames_sha256": hashes, "results": results,
++    }
++    if args.backend == "openvino":
++        import openvino as ov
++        report["openvino_version"] = ov.__version__
++        if args.profile_kernels:
++            report["last_batch_kernel_profile"] = model.execution_profile()
++    # Detect accidental cache changes without decoding or extracting the source video.
++    _, final_hashes = load_frames(args.frame_cache.resolve())
++    if final_hashes != hashes:
++        raise RuntimeError("Fixed input frames changed during benchmarking.")
++    with (args.output_dir / "report.json").open("x") as stream:
++        json.dump(report, stream, indent=2, allow_nan=False)
++    print(json.dumps({key: value for key, value in report.items()
++                      if key not in ("results", "frames_sha256", "last_batch_kernel_profile")}, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/benchmark/moge_compare.py b/tools/benchmark/moge_compare.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9190eb222db2309cf534e88a54a196487eec5ea4
+--- /dev/null
++++ b/tools/benchmark/moge_compare.py
+@@ -0,0 +1,131 @@
++"""Summarize twelve MoGe runs, including relative calibration and geometry changes."""
++
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++
++
++def compare_geometry(reference, candidate, keys):
++    depth_relative_sum = 0.0
++    points_relative_sum = 0.0
++    common_count = 0
++    union_count = 0
++    equal_count = 0
++    pixel_count = 0
++    frames_without_common = 0
++    for left, right in zip(reference, candidate):
++        if len(left[keys.mask]) != len(right[keys.mask]):
++            raise ValueError("Geometry frame counts differ.")
++        for index in range(len(left[keys.mask])):
++            a_mask = np.load(left[keys.mask][index]).astype(bool)
++            b_mask = np.load(right[keys.mask][index]).astype(bool)
++            if a_mask.shape != b_mask.shape:
++                raise ValueError("Geometry image shapes differ.")
++            common = a_mask & b_mask
++            union_count += int((a_mask | b_mask).sum())
++            equal_count += int((a_mask == b_mask).sum())
++            pixel_count += a_mask.size
++            valid = int(common.sum())
++            common_count += valid
++            if valid == 0:
++                frames_without_common += 1
++                continue
++            a_depth = np.load(left[keys.depth][index], mmap_mode="r")[common].astype(np.float64)
++            b_depth = np.load(right[keys.depth][index], mmap_mode="r")[common].astype(np.float64)
++            if not (a_depth > 0).all():
++                raise ValueError("Reference valid depths must be positive.")
++            depth_relative_sum += float((np.abs(a_depth - b_depth) / a_depth).sum())
++            a_points = np.load(left[keys.points][index], mmap_mode="r")[common].astype(np.float64)
++            b_points = np.load(right[keys.points][index], mmap_mode="r")[common].astype(np.float64)
++            lengths = np.linalg.norm(a_points, axis=-1)
++            if not (lengths > 0).all():
++                raise ValueError("Reference valid points must have nonzero camera distance.")
++            points_relative_sum += float((np.linalg.norm(a_points - b_points, axis=-1) / lengths).sum())
++    if common_count == 0:
++        raise ValueError("No jointly valid geometry pixels; relative geometry comparison is undefined.")
++    return {
++        "common_valid_pixels": common_count, "frames_without_common_valid_pixels": frames_without_common,
++        "mask_agreement_percent": equal_count / pixel_count * 100,
++        "valid_mask_iou_percent": common_count / union_count * 100,
++        "depth_mean_relative_change_percent": depth_relative_sum / common_count * 100,
++        "point_mean_displacement_relative_to_reference_camera_distance_percent":
++            points_relative_sum / common_count * 100,
++    }
++
++
++def summarize(root):
++    from data_juicer.utils.constant import CameraCalibrationKeys as Keys, Fields, MetaKeys
++
++    reports = {}
++    for cores in (8, 16, 32):
++        for backend in ("torch", "openvino"):
++            for precision in ("f32", "bf16"):
++                name = f"{backend}_{precision}_{cores}"
++                report = json.loads((root / name / "report.json").read_text())
++                if (report["frames"] != 100 or report["diagnostic_only"] or report["profiling_enabled"]
++                        or report["backend"] != backend or report["precision"] != precision
++                        or report["physical_cores"] != cores):
++                    raise ValueError(f"{name} is not a matching official 100-frame run.")
++                reports[name] = report
++    reference = next(iter(reports.values()))
++    for report in reports.values():
++        if (report["weights_sha256"] != reference["weights_sha256"]
++                or report["frames_sha256"] != reference["frames_sha256"]):
++            raise ValueError("Runs use different weights or images.")
++    comparisons = []
++    for cores in (8, 16, 32):
++        baseline = reports[f"torch_f32_{cores}"]
++
++        def tags(report):
++            return [video for sample in report["results"]
++                    for video in sample[Fields.meta][MetaKeys.camera_calibration_moge_tags]]
++
++        left = tags(baseline)
++        a = np.concatenate([np.asarray(video[Keys.intrinsics]) for video in left])
++        for backend, precision in (("torch", "bf16"), ("openvino", "f32"), ("openvino", "bf16")):
++            report = reports[f"{backend}_{precision}_{cores}"]
++            right = tags(report)
++            b = np.concatenate([np.asarray(video[Keys.intrinsics]) for video in right])
++            if a.shape != b.shape or a.shape != (100, 3, 3):
++                raise ValueError("Calibration results do not contain 100 per-frame matrices.")
++            relative = np.abs(b[:, (0, 1), (0, 1)] - a[:, (0, 1), (0, 1)]) / np.abs(a[:, (0, 1), (0, 1)]) * 100
++            worst = int(relative[:, 0].argmax())
++            row = {
++                "backend": backend, "precision": precision, "physical_cores": cores,
++                "speedup_vs_same_core_torch_f32": baseline["median_seconds"] / report["median_seconds"],
++                "fx_mean_relative_change_percent": float(relative[:, 0].mean()),
++                "fx_max_relative_change_percent": float(relative[:, 0].max()),
++                "fy_mean_relative_change_percent": float(relative[:, 1].mean()),
++                "fy_max_relative_change_percent": float(relative[:, 1].max()),
++                "worst_fx_frame_index_zero_based": worst,
++                **compare_geometry(left, right, Keys),
++            }
++            for field in (Keys.hfov, Keys.vfov):
++                original = np.concatenate([np.asarray(video[field]) for video in left])
++                alternative = np.concatenate([np.asarray(video[field]) for video in right])
++                delta = np.rad2deg(np.abs(original - alternative))
++                row[f"{field}_mean_change_degrees"] = float(delta.mean())
++                row[f"{field}_max_change_degrees"] = float(delta.max())
++                row[f"{field}_at_worst_fx_frame_reference_degrees"] = float(np.rad2deg(original[worst]))
++                row[f"{field}_at_worst_fx_frame_candidate_degrees"] = float(np.rad2deg(alternative[worst]))
++            comparisons.append(row)
++    return comparisons
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("directory", type=Path, help="Completed 12-group matrix directory.")
++    args = parser.parse_args(argv)
++    output = args.directory / "output_differences.json"
++    if output.exists():
++        parser.error("output_differences.json already exists; refusing to overwrite.")
++    comparisons = summarize(args.directory)
++    with output.open("x") as stream:
++        json.dump(comparisons, stream, indent=2, allow_nan=False)
++    print(json.dumps(comparisons, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/benchmark/moge_matrix.py b/tools/benchmark/moge_matrix.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa398ac0997c1129c4ae3039b7980afc11998db7
+--- /dev/null
++++ b/tools/benchmark/moge_matrix.py
+@@ -0,0 +1,93 @@
++"""Run four CPU backends sequentially at 8, 16 and 32 physical cores."""
++
++import argparse
++import csv
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import time
++
++from tools.benchmark.deepcalib_benchmark import select_cpus
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--frame-cache", type=Path, default=Path("outputs/deepcalib_case001_frames_100"))
++    parser.add_argument("--weights", type=Path, default=Path("outputs/moge_models/model.pt"))
++    parser.add_argument("--output-dir", type=Path, required=True)
++    args = parser.parse_args(argv)
++    if not args.weights.is_file() or not (args.frame_cache / "manifest.json").is_file():
++        parser.error("Existing original weights and fixed frame manifest are required.")
++    if args.output_dir.exists():
++        parser.error("--output-dir must be new.")
++    args.output_dir.mkdir(parents=True)
++    root = args.output_dir.resolve()
++    rows = []
++    reference_hashes = None
++    for cores in (8, 16, 32):
++        cpus = select_cpus(cores)
++        allowed = set(cpus)
++        baseline = None
++        for backend, precision in (("torch", "f32"), ("torch", "bf16"), ("openvino", "f32"), ("openvino", "bf16")):
++            name = f"{backend}_{precision}_{cores}"
++            directory = root / name
++            command = [
++                sys.executable, "-m", "tools.benchmark.moge_benchmark",
++                "--frame-cache", str(args.frame_cache.resolve()), "--weights", str(args.weights.resolve()),
++                "--output-dir", str(directory), "--backend", backend, "--precision", precision,
++                "--cores", str(cores), "--batch-size", "8", "--warmup", "1", "--repeats", "3",
++            ]
++            env = os.environ.copy()
++            for key in ("ONEDNN_VERBOSE", "DNNL_VERBOSE", "ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA"):
++                env.pop(key, None)
++            print(f"START {name} CPUs={cpus}", flush=True)
++            violations = []
++            samples = 0
++            with (root / f"{name}.log").open("x") as stream:
++                process = subprocess.Popen(
++                    command, env=env, stdout=stream, stderr=subprocess.STDOUT,
++                    preexec_fn=lambda: os.sched_setaffinity(0, allowed),
++                )
++                while process.poll() is None:
++                    for task in Path(f"/proc/{process.pid}/task").glob("[0-9]*"):
++                        try:
++                            mask = os.sched_getaffinity(int(task.name))
++                        except ProcessLookupError:
++                            continue
++                        samples += 1
++                        if not mask.issubset(allowed):
++                            violations.append({"thread": task.name, "mask": sorted(mask)})
++                    time.sleep(0.5)
++            audit = {"returncode": process.returncode, "interval_seconds": 0.5,
++                     "sampled_thread_masks": samples, "violations": violations, "command": command}
++            (root / f"{name}_affinity.json").write_text(json.dumps(audit, indent=2))
++            if process.returncode != 0 or violations:
++                raise RuntimeError(f"{name} failed: inspect its log and affinity audit.")
++            report = json.loads((directory / "report.json").read_text())
++            hashes = (report["weights_sha256"], report["frames_sha256"])
++            if reference_hashes is None:
++                reference_hashes = hashes
++            if (hashes != reference_hashes or report["frames"] != 100 or report["cpu_affinity"] != cpus
++                    or report["diagnostic_only"] or report["profiling_enabled"]):
++                raise RuntimeError("Comparison inputs or benchmark configuration differ.")
++            if baseline is None:
++                baseline = report["median_seconds"]
++            row = {key: report[key] for key in (
++                "backend", "precision", "physical_cores", "median_seconds", "frames_per_second",
++                "amortized_ms_per_frame",
++            )}
++            row["speedup_vs_same_core_torch_f32"] = baseline / report["median_seconds"]
++            row["report"] = str((directory / "report.json").relative_to(root))
++            rows.append(row)
++            with (root / "performance.csv").open("w") as stream:
++                writer = csv.DictWriter(stream, fieldnames=list(row))
++                writer.writeheader()
++                writer.writerows(rows)
++            print(f"PASS {name}: {row['median_seconds']:.6f}s, {row['frames_per_second']:.3f} frames/s", flush=True)
++    print("ALL TWELVE COMPARISONS PASSED.", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/benchmark/moge_requirements.txt b/tools/benchmark/moge_requirements.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..17eaf65e66b590de0ad6bd47da59617b40999e9f
+--- /dev/null
++++ b/tools/benchmark/moge_requirements.txt
+@@ -0,0 +1,4 @@
++torch==2.8.0+cpu
++torchvision==0.23.0+cpu
++openvino==2026.4.1
++moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a

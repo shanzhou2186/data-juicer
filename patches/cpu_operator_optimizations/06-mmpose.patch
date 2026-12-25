@@ -1,0 +1,443 @@
+diff --git a/data_juicer/ops/common/mmpose_openvino.py b/data_juicer/ops/common/mmpose_openvino.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dffed0c62731014ee3aa29a0af0b27ff19621cd0
+--- /dev/null
++++ b/data_juicer/ops/common/mmpose_openvino.py
+@@ -0,0 +1,91 @@
++from copy import deepcopy
++
++import numpy as np
++import torch
++from mmdeploy.backend.base import BaseWrapper
++
++
++class CachedPoseInputs:
++    def __init__(self, processor):
++        from mmcv.transforms import Compose
++        from mmdeploy.codebase.mmpose.deploy.pose_detection import _get_dataset_metainfo
++        from mmpose.registry import TRANSFORMS
++
++        cfg = processor.model_cfg
++        pipeline = cfg.test_dataloader.dataset.pipeline
++        if cfg.model.type != "TopdownPoseEstimator" or [step.type for step in pipeline] != [
++            "LoadImage", "GetBBoxCenterScale", "TopdownAffine", "PackPoseInputs"
++        ]:
++            raise ValueError("cache_preprocessing requires the standard MMPose top-down affine pipeline")
++        self.pipeline = Compose([TRANSFORMS.build(step) for step in pipeline])
++        self.metadata = _get_dataset_metainfo(cfg)
++
++    def __call__(self, model, images):
++        import mmcv
++
++        batch = {"inputs": [], "data_samples": []}
++        for image in images:
++            pixels = mmcv.imread(image) if isinstance(image, str) else image
++            height, width = pixels.shape[:2]
++            data = dict(img=pixels, img_path=image if isinstance(image, str) else "",
++                        bbox=np.array([[0, 0, width, height]]), bbox_score=np.array([1]))
++            data.update(deepcopy(self.metadata))
++            item = self.pipeline(data)
++            batch["inputs"].append(item["inputs"])
++            batch["data_samples"].append(item["data_samples"])
++        with torch.no_grad():
++            return model.model.test_step(batch)
++
++
++class OpenVINOPoseWrapper(BaseWrapper):
++    def __init__(self, model_path, output_names, precision, threads, batch_size):
++        import openvino as ov
++
++        super().__init__(output_names)
++        config = {
++            "INFERENCE_PRECISION_HINT": precision,
++            "NUM_STREAMS": 1,
++            "PERFORMANCE_HINT": "LATENCY",
++            "ENABLE_CPU_PINNING": False,
++        }
++        if threads is not None:
++            config["INFERENCE_NUM_THREADS"] = threads
++        core = ov.Core()
++        self.batch_size = batch_size
++        graph = str(model_path)
++        if batch_size > 1:
++            graph = core.read_model(graph)
++            shape = graph.input().partial_shape
++            shape[0] = batch_size
++            try:
++                graph.reshape(shape)
++            except RuntimeError as error:
++                raise ValueError("Cannot reshape pose model; use inference_batch_size=1") from error
++        compiled = core.compile_model(graph, "CPU", config)
++        self.outputs = {name: compiled.output(name) for name in output_names}
++        self.request = compiled.create_infer_request()
++
++    def forward(self, inputs):
++        tensors = {name: tensor.detach().cpu().numpy() for name, tensor in inputs.items()}
++        if self.batch_size == 1:
++            values = self.request.infer(tensors)
++            return {name: torch.from_numpy(values[port]) for name, port in self.outputs.items()}
++        name, images = next(iter(tensors.items()))
++        count = len(images)
++        if count < self.batch_size:
++            tensors[name] = np.concatenate([images, np.repeat(images[-1:], self.batch_size - count, axis=0)])
++        values = self.request.infer(tensors)
++        if any(values[port].shape[0] != self.batch_size for port in self.outputs.values()):
++            raise ValueError("Expected one output per image; use inference_batch_size=1")
++        return {name: torch.from_numpy(values[port][:count]) for name, port in self.outputs.items()}
++
++
++def prepare_cpu_pose(factory, model_path, precision, threads, batch_size, cache, device):
++    if device != "cpu":
++        raise ValueError("Optimized pose inference requires CPU")
++    model = factory(device=device)
++    if precision:
++        model.model.wrapper = OpenVINOPoseWrapper(model_path, model.model.output_names, precision, threads, batch_size)
++    if cache:
++        model.cached_inputs = CachedPoseInputs(model.task_processor)
++    return model
+\ No newline at end of file
+diff --git a/data_juicer/ops/mapper/image_mmpose_mapper.py b/data_juicer/ops/mapper/image_mmpose_mapper.py
+index aad85a0f65a81ba0ccae01a579948b0fb5e65491..c3ff7fa324d3213167b72ac28f929876da70216b 100644
+--- a/data_juicer/ops/mapper/image_mmpose_mapper.py
++++ b/data_juicer/ops/mapper/image_mmpose_mapper.py
+@@ -2,6 +2,7 @@ import importlib
+ import os
+ import subprocess
+ import sys
++from functools import partial
+ from typing import Dict, Optional, Sequence, Union
+ 
+ from loguru import logger
+@@ -37,6 +38,11 @@ class ImageMMPoseMapper(Mapper):
+         pose_key: str = MetaKeys.pose_info,
+         visualization_dir: str = None,
+         *args,
++        backend: str = "mmdeploy",
++        precision: Optional[str] = None,
++        inference_threads: Optional[int] = None,
++        cache_preprocessing: bool = False,
++        inference_batch_size: int = 1,
+         **kwargs,
+     ):
+         """
+@@ -46,12 +52,25 @@ class ImageMMPoseMapper(Mapper):
+         :param model_files: Path to the model weight files.
+         :param pose_key: Key to store pose information.
+         :param visualization_dir: Directory to save visualization results.
++        :param backend: Keep MMDeploy's configured backend or use openvino with an ONNX deployment on CPU.
++        :param precision: OpenVINO CPU precision hint, f32 (default), bf16 or f16.
++        :param inference_threads: Optional positive OpenVINO thread count.
++        :param cache_preprocessing: Reuse the standard top-down CPU pipeline and dataset metadata.
++        :param inference_batch_size: Images per OpenVINO call within one sample.
+         :param args: extra args
+         :param kwargs: extra args
+         """
+         self._install_required_packages()
+ 
+         super().__init__(*args, **kwargs)
++        if backend not in ("mmdeploy", "openvino"):
++            raise ValueError("backend must be mmdeploy or openvino")
++        if backend == "mmdeploy" and (precision is not None or inference_threads is not None):
++            raise ValueError("precision and inference_threads require backend=openvino")
++        if backend == "openvino" and (self.accelerator != "cpu" or precision not in (None, "f32", "bf16", "f16")):
++            raise ValueError("OpenVINO requires accelerator=cpu and precision f32, bf16 or f16")
++        if inference_threads is not None and (type(inference_threads) is not int or inference_threads < 1):
++            raise ValueError("inference_threads must be a positive integer")
+         self.pose_key = pose_key
+ 
+         self.deploy_cfg = deploy_cfg
+@@ -69,6 +88,24 @@ class ImageMMPoseMapper(Mapper):
+             deploy_cfg=self.deploy_cfg,
+             model_files=self.model_files,
+         )
++        if type(inference_batch_size) is not int or inference_batch_size < 1:
++            raise ValueError("inference_batch_size must be a positive integer")
++        if inference_batch_size > 1 and backend != "openvino":
++            raise ValueError("Batch inference requires backend=openvino")
++        if cache_preprocessing and self.accelerator != "cpu":
++            raise ValueError("cache_preprocessing requires accelerator=cpu")
++        self.cache_preprocessing = cache_preprocessing
++        self.inference_batch_size = inference_batch_size
++        if backend == "openvino" or cache_preprocessing:
++            from data_juicer.ops.common.mmpose_openvino import prepare_cpu_pose
++
++            if not self.model_files or len(self.model_files) != 1 or not str(self.model_files[0]).endswith(".onnx"):
++                raise ValueError("Optimized CPU inference requires one ONNX model file")
++            self.model_key = partial(
++                prepare_cpu_pose, self.model_key, self.model_files[0],
++                (precision or "f32") if backend == "openvino" else None,
++                inference_threads, inference_batch_size, cache_preprocessing,
++            )
+ 
+     def _install_required_packages(self):
+         try:
+@@ -163,7 +200,19 @@ class ImageMMPoseMapper(Mapper):
+         dataset_meta = dataset_meta_from_config(model.task_processor.model_cfg, dataset_mode="test")
+         keypoint_names = [dataset_meta["keypoint_id2name"][i] for i in range(dataset_meta["num_keypoints"])]
+ 
+-        results = [model(img) for img in images]
++        results = []
++        for start in range(0, len(images), self.inference_batch_size):
++            group = images[start:start + self.inference_batch_size]
++            if self.cache_preprocessing:
++                predictions = model.cached_inputs(model, group)
++            elif self.inference_batch_size > 1:
++                predictions = model(group)
++            else:
++                results.append(model(group[0]))
++                continue
++            if len(predictions) != len(group):
++                raise ValueError("Expected one pose result per image")
++            results.extend([prediction] for prediction in predictions)
+         pose_info = [self.parse_and_filter(res[0]) for res in results]
+         for pinfo in pose_info:
+             pinfo["keypoint_names"] = keypoint_names
+diff --git a/tools/benchmark/image_mmpose.md b/tools/benchmark/image_mmpose.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..05ede8a1506b525306f10ab4b6b234e79f257b58
+--- /dev/null
++++ b/tools/benchmark/image_mmpose.md
+@@ -0,0 +1,109 @@
++# Image MMPose CPU comparison
++
++Base: `09178e1e0ac76cfbfe11232d66244e1ccc5add6f`. No other optimization patch is required.
++The default mapper still prefers CUDA. For CPU, use `accelerator: cpu` and the MMDeploy
++ONNX Runtime deployment config. To select OpenVINO, add `backend: openvino` and optionally
++`precision: bf16` or `precision: f16` (default `f32`) and `inference_threads: 32`. The OpenVINO path still
++requires ONNX Runtime for initial MMDeploy setup; only the inference wrapper is replaced.
++
++Input: `images`, a list of image paths. Output: `__dj__meta__.pose_info`, one entry per
++image. With top-down HRNet-W32 this is one full-frame box (score 1), 17 COCO names,
++17 pairs of original-image pixel coordinates and 17 keypoint scores. There is no person
++detector. Supply individual person crops for multi-person scenes.
++
++## Independent options
++
++- `backend: openvino` selects CPU execution of the same ONNX graph, defaulting to FP32.
++- `cache_preprocessing: true` reuses the dataset metadata and transform pipeline per CPU
++  model instance, with a fresh copy of metadata per image. It does not cache image pixels or
++  predictions. Tested with MMDeploy 1.3.1 and the standard top-down `LoadImage`,
++  `GetBBoxCenterScale`, `TopdownAffine`, `PackPoseInputs` pipeline. This path uses
++  MMDeploy's private `_get_dataset_metainfo` helper and is version-sensitive.
++- `inference_batch_size` defaults to 1. Values above 1 require OpenVINO and a single-input
++  model supporting independent batched predictions. The graph is reshaped in memory. The
++  final batch repeats its last image to fill the batch and discards padded outputs before
++  decoding. Only images **within one sample** are grouped; use 1 for single-image samples
++  or unsupported models. Test new models against their own single-image results first.
++
++Example mapper options (supply the three model and deployment paths):
++
++```yaml
++image_mmpose_mapper:
++  accelerator: cpu
++  backend: openvino
++  precision: f32
++  inference_threads: 32
++  cache_preprocessing: true
++  inference_batch_size: 8
++```
++
++## Reproduction
++
++Run from the patched repository root in a Data-Juicer environment. Tested on Linux with
++Python 3.11, NumPy 1.26.4, PyTorch 2.1.0+cpu, torchvision 0.16.0+cpu, full MMCV 2.1.0
++(matching CPU wheel), MMEngine 0.10.7, MMPose 1.3.2, MMDetection 3.3.0, MMDeploy 1.3.1,
++OpenMIM 0.3.9, setuptools 75.8.0, ONNX 1.16.2, ONNX Runtime 1.31.1 and OpenVINO 2026.4.1.
++Use the [official checkpoint](https://download.openmmlab.com/mmpose/v1/body_2d_keypoint/topdown_heatmap/coco/td-hm_hrnet-w32_8xb64-210e_coco-256x192-81c58e40_20220909.pth)
++as `hrnet.pth` (SHA256 `81c58e403a1ba13a741eb02ba790b5b78bff2a45a9390feebf875f43b8502c8f`).
++Set `MMDEPLOY` to the MMDeploy v1.3.1 source directory and `IMAGES` to a JPEG/PNG directory.
++
++```bash
++export MODEL_CFG=$(python -c 'import mmpose, pathlib; print(pathlib.Path(mmpose.__file__).parent / ".mim/configs/body_2d_keypoint/topdown_heatmap/coco/td-hm_hrnet-w32_8xb64-210e_coco-256x192.py")')
++python - <<'PY'
++import os
++import torch
++from mmpose.apis import init_model
++model = init_model(os.environ['MODEL_CFG'], 'hrnet.pth', device='cpu')
++torch.onnx.export(model, torch.zeros(1, 3, 256, 192), 'end2end.onnx',
++                  input_names=['input'], output_names=['output'], opset_version=11)
++PY
++CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 taskset -c 0-31 \
++  python -m tools.benchmark.image_mmpose_benchmark --images-dir "$IMAGES" \
++  --model-config "$MODEL_CFG" --onnx-model end2end.onnx \
++  --deploy-config "$MMDEPLOY/configs/mmpose/pose-detection_onnxruntime_static.py" \
++  --output-dir outputs/mmpose-run
++```
++
++Use a new output directory. `report.json` contains relative throughput and differences;
++each NPZ contains image paths, keypoint names, coordinates, scores and boxes.
++The default matrix runs 26 cases. Use `--batch-sizes 1 8` for a smaller matrix.
++The benchmark sets ORT intra-op and OpenVINO inference threads to the process affinity
++size. The ORT thread override applies only during benchmark session creation.
++
++## Reference results
++
++Xeon 6982P-C, 32 physical cores, one worker, 100 pre-extracted case_001 JPEGs,
++one sample containing all images. Median of three full passes after one warmup per case.
++Includes image loading, preprocessing, inference, decoding and mapper metadata assignment;
++excludes frame extraction, model initialization, compilation and result file writes.
++
++Relative mapper throughput vs. uncached ORT CPU FP32 batch 1. Each pair is **cache off / on**.
++
++| CPU backend | Batch 1 | Batch 4 | Batch 8 | Batch 16 |
++| --- | ---: | ---: | ---: | ---: |
++| ONNX Runtime FP32 | 1.00x / 1.35x | - | - | - |
++| OpenVINO FP32 | 1.28x / 1.93x | 2.54x / 3.03x | 2.97x / 3.25x | 3.07x / 3.20x |
++| OpenVINO BF16 | 1.48x / 2.43x | 3.47x / 4.36x | 4.58x / 5.28x | 5.29x / 5.67x |
++| OpenVINO FP16 | 1.43x / 2.30x | 3.41x / 4.28x | 4.48x / 5.14x | 5.13x / 5.48x |
++
++At fixed BF16 precision, batching alone (16 vs. 1, cache off) gave 3.57x. Caching added
++63.8% at batch 1 but only 7.2% at batch 16 because batching already amortizes setup.
++All variants matched the corresponding uncached batch-1 outputs at the same precision
++and backend, including scores, boxes and image order. Differences below are vs. ORT.
++
++| OpenVINO precision | Pixel displacement P95 / max | Absolute score delta P95 |
++| --- | ---: | ---: |
++| FP32 | 0 / 0 | 7.75e-7 |
++| BF16 | 11.25 / 684.40 | 0.01042 |
++| FP16 | 0 / 177.88 | 0.00141 |
++
++On this host, all 293 convolution nodes in the compiled graphs selected AVX-512 FP32,
++AMX BF16 and AMX FP16 primitives respectively.
++
++All 1,700 FP32 coordinates matched the baseline. BF16 changed 186 points, with a maximum
++displacement of 684.4 pixels (reference score 0.063). Among 1,258 points with reference
++score >= 0.5, 107 changed, with maximum displacement 67.5 pixels. FP16 changed 38 points
++(P99 11.25 pixels; maximum at reference score 0.127), including 17 of the higher-scoring
++points (maximum 56.25 pixels). Both box arrays and box
++scores matched. These are differences from ORT, not accuracy against ground truth. Precision
++settings are OpenVINO inference hints, not a guarantee about every operation's precision.
+\ No newline at end of file
+diff --git a/tools/benchmark/image_mmpose_benchmark.py b/tools/benchmark/image_mmpose_benchmark.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b894d125eecd1e20725da86888f2f8cd7bd7cf7
+--- /dev/null
++++ b/tools/benchmark/image_mmpose_benchmark.py
+@@ -0,0 +1,126 @@
++"""Compare MMDeploy ONNX Runtime CPU and OpenVINO FP32/BF16/FP16 on one HRNet ONNX export."""
++
++import argparse
++import json
++import math
++import os
++import statistics
++import time
++from pathlib import Path
++from unittest.mock import patch
++
++import numpy as np
++
++
++def run_mapper(mapper, wrapper, images, repeats):
++    from data_juicer.utils.constant import Fields
++
++    def before_forward(module, inputs):
++        starts.append(time.perf_counter())
++
++    def after_forward(module, inputs, result):
++        finishes.append(time.perf_counter())
++
++    wrapper.register_forward_pre_hook(before_forward)
++    wrapper.register_forward_hook(after_forward)
++    elapsed = []
++    inference = []
++    shares = []
++    for iteration in range(repeats + 1):
++        starts, finishes = [], []
++        sample = {mapper.image_key: images, Fields.meta: {}}
++        start = time.perf_counter()
++        output = mapper.process_single(sample)[Fields.meta][mapper.pose_key]
++        duration = time.perf_counter() - start
++        expected = math.ceil(len(images) / mapper.inference_batch_size)
++        if len(starts) != expected or len(finishes) != expected:
++            raise RuntimeError('Expected one backend call per batch')
++        if iteration:
++            elapsed.append(duration)
++            inference.append(sum(end - begin for begin, end in zip(starts, finishes)))
++            shares.append(inference[-1] / duration)
++        if len(output) != len(images):
++            raise ValueError("Expected one pose result per image")
++    return statistics.median(elapsed), statistics.median(inference), statistics.median(shares), output
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--images-dir', type=Path, required=True)
++    parser.add_argument('--onnx-model', required=True)
++    parser.add_argument('--model-config', required=True)
++    parser.add_argument('--deploy-config', required=True)
++    parser.add_argument('--output-dir', type=Path, required=True)
++    parser.add_argument('--repeats', type=int, default=3)
++    parser.add_argument('--limit-images', type=int)
++    parser.add_argument('--batch-sizes', nargs='+', type=int, default=[1, 4, 8, 16])
++    args = parser.parse_args()
++    images = sorted(str(path) for path in args.images_dir.iterdir()
++                    if path.suffix.lower() in {'.jpg', '.jpeg', '.png'})[:args.limit_images]
++    if not images or args.repeats < 1 or min(args.batch_sizes) < 1 or (args.limit_images is not None and args.limit_images < 1):
++        parser.error('Provide images and positive repeat/image counts')
++    from data_juicer.ops.mapper.image_mmpose_mapper import ImageMMPoseMapper
++
++    import onnxruntime as ort
++    import openvino as ov
++    from data_juicer.utils.model_utils import get_model, free_models
++
++    cpus = sorted(os.sched_getaffinity(0))
++    report = {'images': len(images), 'cpus': cpus, 'repeats': args.repeats,
++              'onnxruntime': ort.__version__, 'openvino': ov.__version__, 'results': {}}
++    args.output_dir.mkdir(parents=True, exist_ok=False)
++    cases = [(precision, size, cache) for precision in ('onnxruntime', 'f32', 'bf16', 'f16')
++             for size in ([1] if precision == 'onnxruntime' else sorted({1, *args.batch_sizes}))
++             for cache in (False, True)]
++    for precision, size, cache in cases:
++        name = precision + (f'_b{size}' if size > 1 else '') + ('_cache' if cache else '')
++        options = {} if precision == 'onnxruntime' else dict(backend='openvino', precision=precision, inference_threads=len(cpus))
++        mapper = ImageMMPoseMapper(accelerator='cpu', model_cfg=args.model_config,
++                                   cache_preprocessing=cache, inference_batch_size=size,
++                                   deploy_cfg=args.deploy_config, model_files=args.onnx_model, **options)
++        session = ort.SessionOptions()
++        session.intra_op_num_threads = len(cpus)
++        with patch.object(ort, 'SessionOptions', return_value=session):
++            model = get_model(mapper.model_key, use_cuda=False)
++        if precision == 'onnxruntime' and model.model.wrapper.sess.get_providers() != ['CPUExecutionProvider']:
++            raise RuntimeError('Expected ONNX Runtime CPU baseline')
++        duration, inference, share, output = run_mapper(mapper, model.model.wrapper, images, args.repeats)
++        arrays = {key: np.stack([item[key] for item in output])
++                  for key in ('keypoints', 'keypoint_scores', 'bboxes', 'bbox_scores')}
++        if arrays['keypoints'].shape != (len(images), 1, 17, 2) or not all(
++                np.isfinite(value).all() for value in arrays.values()):
++            raise ValueError('Expected finite COCO 17-point predictions')
++        np.savez(args.output_dir / f'{name}.npz', images=images, names=output[0]['keypoint_names'], **arrays)
++        if name == 'onnxruntime':
++            reference = arrays
++            names = output[0]['keypoint_names']
++            baseline = duration
++            baseline_inference = inference
++        if any(item['keypoint_names'] != names for item in output):
++            raise ValueError('Keypoint names differ from the baseline')
++        if name == precision:
++            single = arrays
++            single_duration = duration
++        identical = all(np.array_equal(value, single[key]) for key, value in arrays.items())
++        delta = np.linalg.norm(arrays['keypoints'] - reference['keypoints'], axis=-1)
++        scores = np.abs(arrays['keypoint_scores'] - reference['keypoint_scores'])
++        confident = delta[reference['keypoint_scores'] >= 0.5]
++        report['results'][name] = dict(relative_throughput=baseline / duration,
++                                       relative_to_single=single_duration / duration,
++                                       identical_to_single=identical, batch_size=size, cache=cache,
++                           relative_inference_throughput=baseline_inference / inference,
++                           inference_share=share, changed_points=int(np.count_nonzero(delta)),
++                           confident_count=int(confident.size),
++                           confident_changed=int(np.count_nonzero(confident)),
++                           confident_max=float(confident.max()) if confident.size else None,
++                                       pixel_p95=float(np.percentile(delta, 95)), pixel_max=float(delta.max()),
++                                       score_p95=float(np.percentile(scores, 95)))
++        free_models()
++        del model
++    text = json.dumps(report, indent=2, allow_nan=False)
++    (args.output_dir / 'report.json').write_text(text)
++    print(text)
++
++
++if __name__ == '__main__':
++    main()
+\ No newline at end of file

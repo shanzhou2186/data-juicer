@@ -1,0 +1,394 @@
+diff --git a/tools/benchmark/sam3d_body.md b/tools/benchmark/sam3d_body.md
+new file mode 100644
+index 000000000..7d05b8f46
+--- /dev/null
++++ b/tools/benchmark/sam3d_body.md
+@@ -0,0 +1,64 @@
++# SAM 3D Body CPU benchmark
++
++Run from the Data-Juicer repository root on Linux in an isolated, working Data-Juicer environment.
++This benchmark does not change the production mapper. Use trusted local repositories and checkpoints only.
++Obtain model access and review the upstream licenses before use. No model weights are distributed.
++
++## Setup
++
++Tested with Python 3.11, NumPy 1.26.4, datasets 3.6.0 and PyArrow 20.0.0. Install a C++ compiler and Python headers.
++The following are additional dependencies, not a replacement for Data-Juicer's requirements:
++
++```bash
++python -m pip install torch==2.8.0+cpu torchvision==0.23.0+cpu --index-url https://download.pytorch.org/whl/cpu
++python -m pip install openvino==2026.4.1 scipy pyyaml ninja fvcore iopath hydra-core omegaconf \
++  yacs einops timm==1.0.20 roma pyrootutils webdataset pytorch-lightning==2.2.5 torchmetrics==1.3.2 \
++  cloudpickle pycocotools black tabulate termcolor
++python -m pip install --no-build-isolation --no-deps 'git+https://github.com/facebookresearch/detectron2.git@a1ce2f9'
++python -m pip install 'git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a'
++git clone https://github.com/facebookresearch/sam-3d-body.git "$HOME/sam-3d-body"
++git clone https://github.com/facebookresearch/dinov3.git "$HOME/dinov3"
++git -C "$HOME/dinov3" checkout --detach 6876159a11b4df116f30f667f8c9888617df0751
++```
++
++Provide a local non-shallow SAM Git clone containing `b5c765a0d89d789985e186d396315e7590887b94`.
++The script checks out that commit in a temporary local clone, adapts CUDA tensor placement and disables automatic
++package installation. Supply the original model config and local DINOv3 hub directory. Only the separate OpenVINO
++export model uses a temporary FP32 config to avoid rounding its weights to BF16 before conversion.
++
++Prepare `$HOME/sam-weights` with the following files:
++
++- `model.ckpt`, `model_config.yaml`, `assets/mhr_model.pt` from [SAM 3D Body DINOv3](https://huggingface.co/facebook/sam-3d-body-dinov3).
++- [ViTDet-H model_final_f05665.pkl](https://dl.fbaipublicfiles.com/detectron2/ViTDet/COCO/cascade_mask_rcnn_vitdet_h/f328730692/model_final_f05665.pkl).
++- [MoGe-2 ViT-L Normal](https://huggingface.co/microsoft/moge-2-vitl-normal) `model.pt` renamed to `moge.pt`
++  (tested SHA-256 `280741fd09bc3f403ccff9967784c2a391b52d2c0742ae3efdb21d9f90cc1a01`).
++
++## Run
++
++Select one logical CPU per physical core using `lscpu -e=CPU,CORE,SOCKET`. Adjust the CPU list and thread count together.
++Use an idle host and a new report path. The default mode is `baseline`; `all` includes seven configurations.
++
++```bash
++OMP_NUM_THREADS=32 taskset -c 0-31 python -m tools.benchmark.sam3d_body_benchmark \
++  --sam-repo "$HOME/sam-3d-body" --dinov3 "$HOME/dinov3" --weights "$HOME/sam-weights" \
++  --images tests/ops/data/img7.jpg tests/ops/data/img8.jpg --threads 32 --rounds 7 \
++  --mode all --report outputs/sam3d/report.json
++```
++
++`baseline` is the sole reference: PyTorch CPU with the original precision settings (ViTDet-H FP32, MoGe-2
++FP16 autocast, DINOv3 BF16). Keep `TRAIN.USE_FP16: true` and `TRAIN.FP16_TYPE: bfloat16` in the supplied config.
++The CPU adapter casts inputs to FP32 at MoGe's explicitly FP32 output projections only.
++`--mode fp32` compares the baseline with all-FP32 PyTorch CPU inference. It disables MoGe autocast and loads
++DINOv3 directly from the original checkpoint in FP32 instead of upcasting BF16 weights. Neither mode needs OpenVINO.
++`torch_fp16` uses PyTorch CPU FP16 autocast on all three backbones without OpenVINO.
++`ov_fp32` runs all three backbones in OpenVINO FP32.
++`encoder` replaces MoGe's encoder and SAM's DINOv3 with OpenVINO FP16. In all optimized modes MoGe's remaining
++layers run outside autocast; throughput and output differences include this change.
++`mixed` also replaces ViTDet-H's backbone with OpenVINO FP32; `fp16` uses OpenVINO FP16 for all three backbones.
++Other stages stay in PyTorch. Each optimized mode includes a baseline. One warm-up per mode precedes rotating timed rounds.
++The JSON contains relative throughput (ratio of medians for the full image list and each backbone), CPU affinity,
++compiled kernels, detection counts and mean/P95/max deviations from baseline on warm-up outputs, not ground-truth errors.
++`mapper_by_round` uses the median baseline time divided by each timed round's full image list time.
++The two example images should yield `[1, 4]`. Each image is processed separately; people within it form a batch.
++No-person-only inputs, count changes, non-finite outputs or recompilation during timing fail the run.
++The in-memory cache holds ten static graphs. Group images by resolution and person count to bound memory and avoid eviction.
+\ No newline at end of file
+diff --git a/tools/benchmark/sam3d_body_benchmark.py b/tools/benchmark/sam3d_body_benchmark.py
+new file mode 100644
+index 000000000..26ac1ef1a
+--- /dev/null
++++ b/tools/benchmark/sam3d_body_benchmark.py
+@@ -0,0 +1,242 @@
++"""Standalone CPU benchmark for Data-Juicer's SAM 3D Body mapper (Linux)."""
++
++import argparse
++import json
++import os
++import statistics
++import subprocess
++import tempfile
++import time
++from collections import Counter
++from contextlib import contextmanager
++from functools import partial, wraps
++from pathlib import Path
++from unittest.mock import patch
++
++REVISION = "b5c765a0d89d789985e186d396315e7590887b94"
++MODES = {
++    "baseline": {},
++    "fp32": {},
++    "torch_fp16": {},
++    "ov_fp32": {"vitdet": "f32", "moge": "f32", "sam": "f32"},
++    "encoder": {"moge": "f16", "sam": "f16"},
++    "mixed": {"vitdet": "f32", "moge": "f16", "sam": "f16"},
++    "fp16": {"vitdet": "f16", "moge": "f16", "sam": "f16"},
++}
++
++
++def prepare(args, root):
++    source = root / "sam-3d-body"
++    subprocess.run(["git", "clone", "-qn", "--local", str(args.sam_repo), str(source)], check=True)
++    subprocess.run(["git", "-C", str(source), "checkout", "-q", "--detach", REVISION], check=True)
++    replacements = {
++        "sam_3d_body/sam_3d_body_estimator.py": [
++            ('recursive_to(batch, "cuda")', 'recursive_to(batch, self.device)', 1),
++        ],
++        "sam_3d_body/models/meta_arch/sam3d_body.py": [
++            ('.cuda()', '.to(batch["img"].device)', 1),
++            ('recursive_to(batch_lhand, "cuda")', 'recursive_to(batch_lhand, batch["img"].device)', 1),
++            ('recursive_to(batch_rhand, "cuda")', 'recursive_to(batch_rhand, batch["img"].device)', 1),
++        ],
++        "sam_3d_body/models/backbones/dinov3.py": [
++            ('"facebookresearch/dinov3"', repr(str(args.dinov3)), 1),
++            ('source="github"', 'source="local"', 1),
++        ],
++    }
++    for indices in ("[76, 40]", "[77, 41]"):
++        replacements["sam_3d_body/models/meta_arch/sam3d_body.py"].insert(
++            0, (f"torch.LongTensor({indices}).cuda()", f"torch.tensor({indices}, device=joint_rotations.device)", 2)
++        )
++    for filename, changes in replacements.items():
++        target = source / filename
++        text = target.read_text()
++        for old, new, count in changes:
++            if text.count(old) != count:
++                raise ValueError(f"Unexpected upstream code in {target}: {old}")
++            text = text.replace(old, new)
++        target.write_text(text)
++
++
++def load_mapper(args):
++    import torch
++    from data_juicer.ops.mapper.image_sam_3d_body_mapper import ImageSAM3DBodyMapper
++    from data_juicer.utils.constant import Fields
++    from data_juicer.utils.model_utils import get_model
++
++    with patch.object(ImageSAM3DBodyMapper, "_install_required_packages", return_value=None):
++        mapper = ImageSAM3DBodyMapper(
++            accelerator="cpu", num_proc=1, checkpoint_path=str(args.weights / "model.ckpt"),
++            mhr_path=str(args.weights / "assets/mhr_model.pt"), detector_path=str(args.weights),
++            fov_path=str(args.weights / "moge.pt"),
++        )
++    estimator = get_model(model_key=mapper.model_key, rank=0, use_cuda=False)
++    if mapper.use_cuda() or estimator.model.backbone_dtype != torch.bfloat16:
++        raise RuntimeError("Use the original SAM DINOv3 config (USE_FP16: true, FP16_TYPE: bfloat16)")
++    for module in estimator.fov_estimator.fov_estimator.modules():
++        if getattr(module, "fp32_output_projection", False):
++            for layer in module.output_blocks:
++                if isinstance(layer, torch.nn.Conv2d):
++                    layer.register_forward_pre_hook(lambda layer, inputs: (inputs[0].float(),))
++    return mapper, estimator, Fields.meta
++
++
++def load_fp32_backbone(weights):
++    import yaml
++    from sam_3d_body.build_models import load_sam_3d_body
++
++    with tempfile.TemporaryDirectory() as directory:
++        root = Path(directory)
++        config = yaml.safe_load((weights / "model_config.yaml").read_text())
++        config["TRAIN"]["USE_FP16"] = False
++        (root / "model_config.yaml").write_text(yaml.safe_dump(config))
++        (root / "model.ckpt").symlink_to(weights / "model.ckpt")
++        model, _ = load_sam_3d_body(str(root / "model.ckpt"), device="cpu", mhr_path=str(weights / "assets/mhr_model.pt"))
++        return model.backbone
++
++
++@contextmanager
++def timed(costs, name):
++    start = time.perf_counter()
++    yield
++    costs[name] += time.perf_counter() - start
++
++
++def compare(reference, people):
++    import numpy as np
++    from scipy.optimize import linear_sum_assignment
++    from scipy.spatial.distance import cdist
++
++    if len(reference) != len(people):
++        raise ValueError(f"Person count changed: {len(reference)} -> {len(people)}")
++    if not people:
++        return {}
++    _, order = linear_sum_assignment(cdist([person["bbox"] for person in reference], [person["bbox"] for person in people]))
++    errors = {}
++    for key in ("bbox", "focal_length", "pred_keypoints_2d", "pred_keypoints_3d", "pred_vertices", "pred_cam_t"):
++        delta = np.array([people[index][key] - person[key] for person, index in zip(reference, order)], dtype=float)
++        distance = np.abs(delta) if key in ("bbox", "focal_length") else np.linalg.norm(delta, axis=-1)
++        errors[key] = distance.ravel()
++    return errors
++
++
++def benchmark(args, mapper, estimator, meta):
++    import numpy as np
++    import torch
++
++    modules = {"vitdet": estimator.detector.detector.backbone,
++               "moge": estimator.fov_estimator.fov_estimator.encoder, "sam": estimator.model.backbone}
++    modes = list(MODES) if args.mode == "all" else list(dict.fromkeys(["baseline", args.mode]))
++    backend = None
++    fp32_backbone = load_fp32_backbone(args.weights) if len(modes) > 1 else None
++    if any(MODES[name] for name in modes):
++        from tools.benchmark.sam3d_body_openvino import Backend
++
++        backend = Backend({**modules, "sam": fp32_backbone}, args.threads)
++
++    moge = estimator.fov_estimator.fov_estimator
++    infer = moge.infer
++
++    def instrument(name, original):
++        @wraps(original)
++        def forward(*inputs, **kwargs):
++            with timed(costs, name):
++                if mode == "torch_fp16":
++                    model = fp32_backbone if name == "sam" else original
++                    with torch.autocast("cpu", dtype=torch.float16):
++                        output = model(*inputs, **kwargs)
++                    if name == "moge":
++                        return tuple(value.float() for value in output)
++                    if name == "vitdet":
++                        return {key: value.float() for key, value in output.items()}
++                    return output
++                if mode == "fp32" and name == "sam":
++                    return fp32_backbone(*inputs, **kwargs)
++                if name in MODES[mode]:
++                    return backend.run(name, MODES[mode][name], *inputs, **kwargs)
++                return original(*inputs, **kwargs)
++        return forward
++
++    for name, module in modules.items():
++        module.forward = instrument(name, module.forward)
++    runs = {name: [] for name in modes}
++    references = []
++    deviations = {}
++    for iteration in range(args.rounds + 1):
++        offset = iteration % len(modes)
++        for mode in modes[offset:] + modes[:offset]:
++            moge.infer = infer if mode == "baseline" else partial(infer, use_fp16=False)
++            estimator.model.backbone_dtype = torch.bfloat16 if mode == "baseline" else torch.float32
++            costs = Counter()
++            differences = {}
++            compiled_before = len(backend.details) if backend else 0
++            for index, image in enumerate(args.images):
++                sample = {"images": [str(image)], meta: {}}
++                with timed(costs, "mapper"):
++                    people = mapper.process_single(sample)[meta]["sam_3d_body_data"][0]
++                if not iteration and mode == "baseline":
++                    references.append(people)
++                if len(people) != len(references[index]):
++                    raise ValueError(f"{mode}: detection count changed for {image}")
++                for person in people:
++                    if any(not np.isfinite(value).all() for value in person.values() if value is not None):
++                        raise ValueError(f"{mode}: non-finite output for {image}")
++                if not iteration:
++                    for key, values in compare(references[index], people).items():
++                        differences.setdefault(key, []).append(values)
++            if not any(references):
++                raise ValueError("No people detected; cannot benchmark the complete pipeline")
++            if iteration:
++                if backend and len(backend.details) != compiled_before:
++                    raise RuntimeError("Graph cache exceeded during timing; split inputs into smaller shape groups")
++                runs[mode].append(costs)
++            else:
++                deviations[mode] = {}
++                for key, arrays in differences.items():
++                    values = np.concatenate(arrays)
++                    deviations[mode][key] = dict(mean=float(values.mean()), p95=float(np.percentile(values, 95)),
++                                                 maximum=float(values.max()))
++            print(f"Finished round {iteration}: {mode}", flush=True)
++    medians = {name: {key: statistics.median(run[key] for run in records) for key in records[0]}
++               for name, records in runs.items()}
++    ratios = {name: {key: medians['baseline'][key] / value for key, value in times.items()}
++              for name, times in medians.items()}
++    return dict(torch=torch.__version__, revision=REVISION, baseline="CPU: ViTDet FP32, MoGe FP16 autocast, DINOv3 BF16",
++                cpus=sorted(os.sched_getaffinity(0)),
++                threads=args.threads, rounds=args.rounds, images=list(map(str, args.images)),
++                counts=list(map(len, references)), relative_throughput=ratios, deviations=deviations,
++                mapper_by_round={name: [medians["baseline"]["mapper"] / run["mapper"] for run in records]
++                                 for name, records in runs.items()},
++                compiled=backend.details if backend else [])
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    for flag in ("--sam-repo", "--dinov3", "--weights", "--report"):
++        parser.add_argument(flag, type=Path, required=True)
++    parser.add_argument("--images", nargs="+", type=Path, required=True)
++    parser.add_argument("--threads", type=int, default=32)
++    parser.add_argument("--rounds", type=int, default=7)
++    parser.add_argument("--mode", choices=["all", *MODES], default="baseline")
++    args = parser.parse_args()
++    if args.report.exists() or args.rounds < 1 or not 0 < args.threads <= len(os.sched_getaffinity(0)):
++        parser.error("Use a new report path, positive rounds and threads within CPU affinity")
++    args.weights = args.weights.resolve()
++    args.dinov3 = args.dinov3.resolve()
++    files = ["model_config.yaml", "model.ckpt", "assets/mhr_model.pt", "model_final_f05665.pkl", "moge.pt"]
++    for path in [*args.images, args.dinov3 / "hubconf.py", *(args.weights / item for item in files)]:
++        if not path.is_file():
++            parser.error(f"Missing file: {path}")
++    os.environ.update(CUDA_VISIBLE_DEVICES="-1", OMP_NUM_THREADS=str(args.threads))
++    with tempfile.TemporaryDirectory(prefix="dj-sam3d-") as directory:
++        root = Path(directory)
++        os.environ["DATA_JUICER_ASSETS_CACHE"] = directory
++        prepare(args, root)
++        report = benchmark(args, *load_mapper(args))
++    args.report.parent.mkdir(parents=True, exist_ok=True)
++    with args.report.open("x") as output:
++        json.dump(report, output, indent=2, allow_nan=False)
++    print(json.dumps(report["relative_throughput"], indent=2))
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/tools/benchmark/sam3d_body_openvino.py b/tools/benchmark/sam3d_body_openvino.py
+new file mode 100644
+index 000000000..260ff93f0
+--- /dev/null
++++ b/tools/benchmark/sam3d_body_openvino.py
+@@ -0,0 +1,67 @@
++"""Static CPU graphs for the three SAM 3D Body benchmark backbones."""
++
++from collections import Counter
++from copy import copy
++from functools import lru_cache
++
++import openvino as ov
++import torch
++
++
++class Adapter(torch.nn.Module):
++    def __init__(self, module, args, kwargs, keys):
++        super().__init__()
++        self.module = module
++        self.args = args
++        self.kwargs = kwargs
++        self.keys = keys
++
++    def forward(self, image):
++        output = self.module(image, *self.args, **self.kwargs)
++        if self.keys:
++            return tuple(output[key] for key in self.keys)
++        return output
++
++
++class Backend:
++    def __init__(self, modules, threads):
++        self.core = ov.Core()
++        self.models = {name: copy(module) for name, module in modules.items()}
++        self.threads = threads
++        self.details = []
++        self.compiled = lru_cache(maxsize=10)(self._compile)
++
++    def _compile(self, name, precision, shape, args, options):
++        module = self.models[name]
++        with torch.inference_mode(False), torch.no_grad():
++            example = torch.zeros(shape, dtype=torch.float32)
++            keys = tuple(module(example)) if name == "vitdet" else ()
++            wrapped = Adapter(module, args, dict(options), keys).eval()
++            traced = torch.jit.trace(wrapped, example, check_trace=False)
++            graph = ov.convert_model(traced, example_input=example)
++            graph.reshape({0: list(shape)})
++            config = {
++                "INFERENCE_PRECISION_HINT": precision,
++                "INFERENCE_NUM_THREADS": self.threads,
++                "NUM_STREAMS": 1,
++                "ENABLE_CPU_PINNING": False,
++                "PERFORMANCE_HINT": "LATENCY",
++            }
++            compiled = self.core.compile_model(graph, "CPU", config)
++        if compiled.get_property("INFERENCE_PRECISION_HINT") != getattr(ov.Type, precision):
++            raise RuntimeError(f"CPU plugin did not accept {precision} for {name}")
++        kernels = Counter()
++        for node in compiled.get_runtime_model().get_ops():
++            info = node.get_rt_info()
++            if "primitiveType" in info:
++                kernels[info["primitiveType"].value] += 1
++        self.details.append(dict(name=name, precision=precision, shape=shape, kernels=kernels, version=ov.__version__))
++        return compiled, keys
++
++    def run(self, name, precision, image, *args, **kwargs):
++        compiled, keys = self.compiled(name, precision, tuple(image.shape), args, tuple(sorted(kwargs.items())))
++        results = compiled([image.detach().contiguous().numpy()])
++        outputs = tuple(torch.from_numpy(results[port]).float() for port in compiled.outputs)
++        if keys:
++            return dict(zip(keys, outputs, strict=True))
++        return outputs if len(outputs) > 1 else outputs[0]
+\ No newline at end of file

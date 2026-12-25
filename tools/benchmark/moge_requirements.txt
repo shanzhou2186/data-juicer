@@ -1,0 +1,4 @@
+torch==2.8.0+cpu
+torchvision==0.23.0+cpu
+openvino==2026.4.1
+moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a

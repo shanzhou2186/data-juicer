@@ -2,6 +2,7 @@ import importlib
 import os
 import subprocess
 import sys
+from functools import partial
 from typing import Dict, Optional, Sequence, Union
 
 from loguru import logger
@@ -37,6 +38,11 @@ class ImageMMPoseMapper(Mapper):
         pose_key: str = MetaKeys.pose_info,
         visualization_dir: str = None,
         *args,
+        backend: str = "mmdeploy",
+        precision: Optional[str] = None,
+        inference_threads: Optional[int] = None,
+        cache_preprocessing: bool = False,
+        inference_batch_size: int = 1,
         **kwargs,
     ):
         """
@@ -46,12 +52,25 @@ class ImageMMPoseMapper(Mapper):
         :param model_files: Path to the model weight files.
         :param pose_key: Key to store pose information.
         :param visualization_dir: Directory to save visualization results.
+        :param backend: Keep MMDeploy's configured backend or use openvino with an ONNX deployment on CPU.
+        :param precision: OpenVINO CPU precision hint, f32 (default), bf16 or f16.
+        :param inference_threads: Optional positive OpenVINO thread count.
+        :param cache_preprocessing: Reuse the standard top-down CPU pipeline and dataset metadata.
+        :param inference_batch_size: Images per OpenVINO call within one sample.
         :param args: extra args
         :param kwargs: extra args
         """
         self._install_required_packages()
 
         super().__init__(*args, **kwargs)
+        if backend not in ("mmdeploy", "openvino"):
+            raise ValueError("backend must be mmdeploy or openvino")
+        if backend == "mmdeploy" and (precision is not None or inference_threads is not None):
+            raise ValueError("precision and inference_threads require backend=openvino")
+        if backend == "openvino" and (self.accelerator != "cpu" or precision not in (None, "f32", "bf16", "f16")):
+            raise ValueError("OpenVINO requires accelerator=cpu and precision f32, bf16 or f16")
+        if inference_threads is not None and (type(inference_threads) is not int or inference_threads < 1):
+            raise ValueError("inference_threads must be a positive integer")
         self.pose_key = pose_key
 
         self.deploy_cfg = deploy_cfg
@@ -69,6 +88,24 @@ class ImageMMPoseMapper(Mapper):
             deploy_cfg=self.deploy_cfg,
             model_files=self.model_files,
         )
+        if type(inference_batch_size) is not int or inference_batch_size < 1:
+            raise ValueError("inference_batch_size must be a positive integer")
+        if inference_batch_size > 1 and backend != "openvino":
+            raise ValueError("Batch inference requires backend=openvino")
+        if cache_preprocessing and self.accelerator != "cpu":
+            raise ValueError("cache_preprocessing requires accelerator=cpu")
+        self.cache_preprocessing = cache_preprocessing
+        self.inference_batch_size = inference_batch_size
+        if backend == "openvino" or cache_preprocessing:
+            from data_juicer.ops.common.mmpose_openvino import prepare_cpu_pose
+
+            if not self.model_files or len(self.model_files) != 1 or not str(self.model_files[0]).endswith(".onnx"):
+                raise ValueError("Optimized CPU inference requires one ONNX model file")
+            self.model_key = partial(
+                prepare_cpu_pose, self.model_key, self.model_files[0],
+                (precision or "f32") if backend == "openvino" else None,
+                inference_threads, inference_batch_size, cache_preprocessing,
+            )
 
     def _install_required_packages(self):
         try:
@@ -163,7 +200,19 @@ class ImageMMPoseMapper(Mapper):
         dataset_meta = dataset_meta_from_config(model.task_processor.model_cfg, dataset_mode="test")
         keypoint_names = [dataset_meta["keypoint_id2name"][i] for i in range(dataset_meta["num_keypoints"])]
 
-        results = [model(img) for img in images]
+        results = []
+        for start in range(0, len(images), self.inference_batch_size):
+            group = images[start:start + self.inference_batch_size]
+            if self.cache_preprocessing:
+                predictions = model.cached_inputs(model, group)
+            elif self.inference_batch_size > 1:
+                predictions = model(group)
+            else:
+                results.append(model(group[0]))
+                continue
+            if len(predictions) != len(group):
+                raise ValueError("Expected one pose result per image")
+            results.extend([prediction] for prediction in predictions)
         pose_info = [self.parse_and_filter(res[0]) for res in results]
         for pinfo in pose_info:
             pinfo["keypoint_names"] = keypoint_names
