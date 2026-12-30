@@ -20,7 +20,20 @@ git apply --reverse --check "$PATCH"
 git status --short
 ```
 
-每步成功后再继续。`--check` 只检查，不写文件。预期修改 Mapper 和对应单测，新增 `tools/benchmark/image_detection_yolo_benchmark.py` 及同名 `.md`。新文件未暂存，单看 `git diff` 不会列出它们。若提示补丁不适用，先用 `git rev-parse HEAD` 核对提交，再检查是否已应用，不要强行覆盖。
+每步成功后再继续。`--check` 只检查，不写文件。若提示补丁不适用，先用 `git rev-parse HEAD` 核对提交，再检查是否已应用，不要强行覆盖。
+
+### 补丁改动清单
+
+在干净的基线上应用补丁后，`git status --short` 应列出以下 **4 个文件：修改 2 个，新增 2 个**。新增文件尚未暂存，单看 `git diff` 不会列出它们。
+
+| 状态 | 文件（相对仓库根目录） | 改动内容 |
+| --- | --- | --- |
+| `M` 修改 | `data_juicer/ops/mapper/image_detection_yolo_mapper.py` | 增加 PyTorch 和 OpenVINO 后端选择、FP32/BF16/FP16 精度选择、Channels Last 和样本内同尺寸图片批量推理。 |
+| `M` 修改 | `tests/ops/mapper/test_image_detection_yolo_mapper.py` | 增加参数校验、批量顺序、输入布局和 OpenVINO 动态批量测试。 |
+| `??` 新增 | `tools/benchmark/image_detection_yolo_benchmark.py` | 以原始 CPU FP32 为基线，比较吞吐量、加速比、检测框匹配数量和平均 IoU。 |
+| `??` 新增 | `tools/benchmark/image_detection_yolo_benchmark.md` | 提供英文配置说明、复现命令、性能数据和 AMX 对照方法。 |
+
+只有 Mapper 改动影响生产推理。补丁不修改框架基类、公共模型加载模块、第三方库或磁盘上的模型权重。
 
 ## 2. 准备环境和权重
 
