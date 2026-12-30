@@ -453,3 +453,9 @@ Xeon 6982P-C，32 物理核，单个视频前 16 帧，双手各 16 个有效帧
 
 仅 ViT 改为 OpenVINO FP16，时序模块、MANO 和 YOLO 保持 FP32。相同输入处理下 OV FP16 对 OV FP32 主干为 3.445×、完整 Mapper 为 1.518×。组合组另含解码帧复用和 8 线程按序裁剪，不应全部归因于 AMX。相对 eval FP32 最大关节偏移 0.0002351（模型单位）。详见 [HaWoR 模块分布、精度与实验范围](HAWOR_ZH.md)。
 
+## 10. 图像目标检测（YOLO11n，8 核）
+
+YOLO11n 单独使用 CPU 0–7，不纳入前面的 32 核汇总。100 张同尺寸图片的端到端稳态吞吐量：原始 PyTorch FP32 逐张处理为 41.14 张/秒，批量 8 时 PyTorch FP16 Channels Last 为 124.02 张/秒，OpenVINO FP16 为 128.21 张/秒。后者相对原版的 **3.12×** 包含批量和后端等多项收益，不是 AMX 单项加速比。PyTorch FP16 Channels Last 批量 8 的独立 AMX 开关对照为 **1.42×**。
+
+本分支已应用补丁，参见[测试指南](YOLO_APPLY_PATCH_ZH.md)、[优化报告](YOLO_CPU_REPORT_ZH.md)和[AMX 对照命令](../../tools/benchmark/image_detection_yolo_benchmark.md#amx-comparison)。
+
