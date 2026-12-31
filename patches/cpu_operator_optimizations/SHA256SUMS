@@ -9,4 +9,4 @@ e69a48993ea0d9c2f11c045636a7f13dfdfbb615f4f1d625336099375965b106  ./08-wilor.pat
 9412eb8f2d621df5c8deaf8e9b0769198e48edf0afe048a4b93e34d18b41b409  ./09-hawor.patch
 7bdbc2ffdf9dadfeedb5eb03b36dca23cf5652331e3b65b552bfde12a7302717  ./10-image-detection-yolo.patch
 73360ec6f80afed16ba0c79d50ed49d7191299ea43d8bbba5037a7cca249c9c5  ./11-image-tagging.patch
-c420e8dad0c538aa484665f2b5e904172ba59ef17f958eba0d662257a25e625a  ./12-generate-qa-from-text.patch
+8fe09ac322b85a5be16be4b7090eec5f0155509a8eb77733adbd8bc8b84b9bf6  ./12-generate-qa-from-text.patch

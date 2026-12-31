@@ -16,8 +16,9 @@ git apply "$BUNDLE/12-generate-qa-from-text.patch"
 | tests/ops/mapper/test_generate_qa_from_text_mapper.py | 修改 | 模拟引擎验证默认值、尾批、空解析、字段映射、max_num 和错误处理；不影响生产。 |
 | tools/benchmark/generate_qa_from_text_benchmark.py | 新增 | 调用 Mapper、检查提示词顺序与输出映射、记录耗时与生成 token；仅测试。 |
 | tools/benchmark/generate_qa_from_text_samples.txt | 新增 | 32 篇短文本，每行一篇；仅测试。 |
+| tools/benchmark/generate_qa_from_text_benchmark.md | 新增 | [英文运行指南](../../tools/benchmark/generate_qa_from_text_benchmark.md)，含原版逐条、补丁后批量及基准运行命令；不影响生产。 |
 
-指南、报告、索引和校验文件独立交付，不在补丁内。
+本中文指南、中文报告、索引和校验文件独立交付，不在补丁内。
 
 ## 2. CPU 环境与配置
 
