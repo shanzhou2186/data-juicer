@@ -42,6 +42,7 @@ class GenerateQAFromTextMapper(Mapper):
         *,
         output_pattern: Optional[str] = None,
         enable_vllm: bool = False,
+        vllm_batch_size: PositiveInt = 1,
         model_params: Optional[Dict] = None,
         sampling_params: Optional[Dict] = None,
         **kwargs,
@@ -55,6 +56,8 @@ class GenerateQAFromTextMapper(Mapper):
         :param output_pattern: Regular expression pattern to extract
             questions and answers from model response.
         :param enable_vllm: Whether to use vllm for inference acceleration.
+        :param vllm_batch_size: Maximum conversations per vLLM chat call within
+            a mapper batch. Set batch_size at least this large for full batches.
         :param model_params: Parameters for initializing the model.
         :param sampling_params: Sampling parameters for text generation,
             e.g {'temperature': 0.9, 'top_p': 0.95}
@@ -84,6 +87,9 @@ class GenerateQAFromTextMapper(Mapper):
             self.output_pattern = output_pattern
 
         self.enable_vllm = enable_vllm
+        if vllm_batch_size < 1:
+            raise ValueError("vllm_batch_size must be positive")
+        self.vllm_batch_size = vllm_batch_size
         model_params = model_params or {}
         sampling_params = sampling_params or {}
 
@@ -110,25 +116,32 @@ class GenerateQAFromTextMapper(Mapper):
             qa_list.append((user.strip(), assistant.strip()))
         return qa_list
 
+    def _generate_outputs(self, model, texts):
+        if self.enable_vllm:
+            for start in range(0, len(texts), self.vllm_batch_size):
+                conversations = [
+                    [{"role": "user", "content": text}] for text in texts[start : start + self.vllm_batch_size]
+                ]
+                messages = conversations[0] if len(conversations) == 1 else conversations
+                responses = model.chat(messages, self.sampling_params)
+                if len(responses) != len(conversations):
+                    raise ValueError("vLLM response count does not match input count")
+                for response in responses:
+                    yield response.outputs[0].text
+        else:
+            for text in texts:
+                messages = [{"role": "user", "content": text}]
+                response = model(messages, return_full_text=False, **self.sampling_params)
+                yield response[0]["generated_text"]
+
     def process_batched(self, samples, rank=None):
         model, _ = get_model(self.model_key, rank, self.use_cuda())
 
         input_keys = samples.keys()
-        num_samples = len(samples[next(iter(input_keys))])
         output_keys = input_keys | {self.query_key, self.response_key}
         output_samples = {key: [] for key in output_keys}
 
-        for i in range(num_samples):
-            messages = [{"role": "user", "content": samples[self.text_key][i]}]
-
-            if self.enable_vllm:
-                response = model.chat(messages, self.sampling_params)
-                output = response[0].outputs[0].text
-            else:
-                # model is pipe
-                response = model(messages, return_full_text=False, **self.sampling_params)
-                output = response[0]["generated_text"]
-
+        for i, output in enumerate(self._generate_outputs(model, samples[self.text_key])):
             qa_list = self.parse_output(output)
 
             if self.max_num is not None:

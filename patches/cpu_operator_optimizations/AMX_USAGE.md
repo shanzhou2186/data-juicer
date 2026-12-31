@@ -465,3 +465,7 @@ YOLO11n 单独使用 CPU 0–7，不纳入前面的 32 核汇总。100 张同尺
 
 本分支已应用补丁，参见[测试指南](RAM_APPLY_PATCH_ZH.md)和[优化报告](RAM_CPU_REPORT_ZH.md)。单图样本请设置 `cpu_batch_size: 1`。
 
+## 12. 文本问答生成（Doc2QA，32 核）
+
+`enable_vllm: true` 时设置 `batch_size: 32` 和 `vllm_batch_size: 8` 或 `16`。vLLM CPU BF16 在 32 篇短文本上逐条、批量 8、批量 16 分别为 11.29、82.42、148.25 生成 token/s。相对逐条，文档吞吐提升至 7.30×、13.40×，属于批量收益。解析成功篇数分别为 31、31、30。参见[应用指南](DOC2QA_APPLY_PATCH_ZH.md)与[性能报告](DOC2QA_CPU_REPORT_ZH.md)。
+

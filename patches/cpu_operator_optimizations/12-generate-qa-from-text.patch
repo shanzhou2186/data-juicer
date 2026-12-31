@@ -1,0 +1,258 @@
+diff --git a/data_juicer/ops/mapper/generate_qa_from_text_mapper.py b/data_juicer/ops/mapper/generate_qa_from_text_mapper.py
+index 88b8717d7..1921f6e05 100644
+--- a/data_juicer/ops/mapper/generate_qa_from_text_mapper.py
++++ b/data_juicer/ops/mapper/generate_qa_from_text_mapper.py
+@@ -42,6 +42,7 @@ class GenerateQAFromTextMapper(Mapper):
+         *,
+         output_pattern: Optional[str] = None,
+         enable_vllm: bool = False,
++        vllm_batch_size: PositiveInt = 1,
+         model_params: Optional[Dict] = None,
+         sampling_params: Optional[Dict] = None,
+         **kwargs,
+@@ -55,6 +56,8 @@ class GenerateQAFromTextMapper(Mapper):
+         :param output_pattern: Regular expression pattern to extract
+             questions and answers from model response.
+         :param enable_vllm: Whether to use vllm for inference acceleration.
++        :param vllm_batch_size: Maximum conversations per vLLM chat call within
++            a mapper batch. Set batch_size at least this large for full batches.
+         :param model_params: Parameters for initializing the model.
+         :param sampling_params: Sampling parameters for text generation,
+             e.g {'temperature': 0.9, 'top_p': 0.95}
+@@ -84,6 +87,9 @@ class GenerateQAFromTextMapper(Mapper):
+             self.output_pattern = output_pattern
+ 
+         self.enable_vllm = enable_vllm
++        if vllm_batch_size < 1:
++            raise ValueError("vllm_batch_size must be positive")
++        self.vllm_batch_size = vllm_batch_size
+         model_params = model_params or {}
+         sampling_params = sampling_params or {}
+ 
+@@ -110,25 +116,32 @@ class GenerateQAFromTextMapper(Mapper):
+             qa_list.append((user.strip(), assistant.strip()))
+         return qa_list
+ 
++    def _generate_outputs(self, model, texts):
++        if self.enable_vllm:
++            for start in range(0, len(texts), self.vllm_batch_size):
++                conversations = [
++                    [{"role": "user", "content": text}] for text in texts[start : start + self.vllm_batch_size]
++                ]
++                messages = conversations[0] if len(conversations) == 1 else conversations
++                responses = model.chat(messages, self.sampling_params)
++                if len(responses) != len(conversations):
++                    raise ValueError("vLLM response count does not match input count")
++                for response in responses:
++                    yield response.outputs[0].text
++        else:
++            for text in texts:
++                messages = [{"role": "user", "content": text}]
++                response = model(messages, return_full_text=False, **self.sampling_params)
++                yield response[0]["generated_text"]
++
+     def process_batched(self, samples, rank=None):
+         model, _ = get_model(self.model_key, rank, self.use_cuda())
+ 
+         input_keys = samples.keys()
+-        num_samples = len(samples[next(iter(input_keys))])
+         output_keys = input_keys | {self.query_key, self.response_key}
+         output_samples = {key: [] for key in output_keys}
+ 
+-        for i in range(num_samples):
+-            messages = [{"role": "user", "content": samples[self.text_key][i]}]
+-
+-            if self.enable_vllm:
+-                response = model.chat(messages, self.sampling_params)
+-                output = response[0].outputs[0].text
+-            else:
+-                # model is pipe
+-                response = model(messages, return_full_text=False, **self.sampling_params)
+-                output = response[0]["generated_text"]
+-
++        for i, output in enumerate(self._generate_outputs(model, samples[self.text_key])):
+             qa_list = self.parse_output(output)
+ 
+             if self.max_num is not None:
+diff --git a/tests/ops/mapper/test_generate_qa_from_text_mapper.py b/tests/ops/mapper/test_generate_qa_from_text_mapper.py
+index 74b68799f..ca4cc51e2 100644
+--- a/tests/ops/mapper/test_generate_qa_from_text_mapper.py
++++ b/tests/ops/mapper/test_generate_qa_from_text_mapper.py
+@@ -1,4 +1,6 @@
+ import unittest
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
+ 
+ from loguru import logger
+ 
+@@ -66,6 +68,42 @@ class GenerateQAFromTextMapperTest(DataJuicerTestCaseBase):
+     #                  sampling_params=sampling_params)
+ 
+ 
++class VllmBatchTest(unittest.TestCase):
++    def run_batch(self, replies, **options):
++        module = 'data_juicer.ops.mapper.generate_qa_from_text_mapper'
++        model = Mock()
++        model.chat.side_effect = [
++            [SimpleNamespace(outputs=[SimpleNamespace(text=text)]) for text in group]
++            for group in replies
++        ]
++        with patch(module + '.vllm', Mock()), patch(module + '.get_model', return_value=(model, None)):
++            op = GenerateQAFromTextMapper(hf_model='test-model', enable_vllm=True,
++                                          sampling_params={'max_tokens': 200}, **options)
++            rows = op.process_batched({'text': ['a', 'b', 'c'], 'id': [1, 2, 3]})
++        return model.chat.call_args_list, rows, op
++
++    def test_batch_tail_and_mapping(self):
++        replies = [['Human: A Assistant: X Human: B Assistant: Y', 'none'], ['Human: C Assistant: Z']]
++        calls, rows, op = self.run_batch(replies, vllm_batch_size=2)
++        self.assertEqual(calls[0].args[0], [[{'role': 'user', 'content': text}] for text in 'ab'])
++        self.assertEqual(calls[1].args[0], [{'role': 'user', 'content': 'c'}])
++        self.assertEqual(rows['id'], [1, 1, 3])
++        self.assertEqual(rows[op.query_key], ['A', 'B', 'C'])
++        self.assertEqual(rows[op.response_key], ['X', 'Y', 'Z'])
++        self.assertEqual(self.run_batch(replies, vllm_batch_size=2, max_num=1)[1]['id'], [1, 3])
++
++    def test_default_serial(self):
++        calls, rows, op = self.run_batch([['Human: A Assistant: X']] * 3)
++        self.assertEqual([call.args[0][0]['content'] for call in calls], list('abc'))
++        self.assertEqual(rows['id'], [1, 2, 3])
++
++    def test_invalid_batch(self):
++        with self.assertRaisesRegex(ValueError, 'positive'):
++            self.run_batch([], vllm_batch_size=0)
++        with self.assertRaisesRegex(ValueError, 'response count'):
++            self.run_batch([['none']], vllm_batch_size=2)
++
++
+ class ParseOutputTest(DataJuicerTestCaseBase):
+     """Test parse_output method without requiring model initialization."""
+ 
+diff --git a/tools/benchmark/generate_qa_from_text_benchmark.py b/tools/benchmark/generate_qa_from_text_benchmark.py
+new file mode 100644
+index 000000000..53105f092
+--- /dev/null
++++ b/tools/benchmark/generate_qa_from_text_benchmark.py
+@@ -0,0 +1,82 @@
++import argparse
++import json
++import statistics
++import time
++from pathlib import Path
++from unittest.mock import patch
++
++from data_juicer.ops.mapper.generate_qa_from_text_mapper import GenerateQAFromTextMapper
++from data_juicer.utils.model_utils import get_model
++
++
++def benchmark(args):
++    texts = args.input.read_text(encoding="utf-8").splitlines()
++    if not texts or not all(text.strip() for text in texts) or args.rounds < 1:
++        raise ValueError("Provide nonempty documents and at least one round")
++    start = time.perf_counter()
++    op = GenerateQAFromTextMapper(
++        accelerator="cpu",
++        hf_model=args.model,
++        enable_vllm=True,
++        batch_size=32,
++        model_params=dict(dtype="bfloat16", tensor_parallel_size=1, max_model_len=1024,
++                          max_num_seqs=32, enable_prefix_caching=False),
++        sampling_params=dict(temperature=0, top_p=1, max_tokens=200),
++    )
++    model, tokenizer = get_model(op.model_key, None, False)
++    op.process_batched({"text": texts[:1]})
++    print("init+warm", time.perf_counter() - start, flush=True)
++    expected = [tokenizer.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True)
++                for text in texts]
++    chat = model.chat
++    responses = []
++    calls = []
++
++    def capture(*values, **options):
++        result = chat(*values, **options)
++        calls.append(len(result))
++        responses.extend(result)
++        return result
++
++    with args.output.open("x", encoding="utf-8") as stream, patch.object(model, "chat", capture):
++        for size in args.batches:
++            op.vllm_batch_size = size
++            durations = []
++            for trial in range(args.rounds):
++                responses.clear()
++                calls.clear()
++                start = time.perf_counter()
++                rows = []
++                for offset in range(0, len(texts), op.batch_size):
++                    batch = texts[offset : offset + op.batch_size]
++                    samples = {"text": batch, "source_id": list(range(offset, offset + len(batch)))}
++                    rows.append(op.process_batched(samples))
++                elapsed = time.perf_counter() - start
++                durations.append(elapsed)
++                if [response.prompt_token_ids for response in responses] != expected:
++                    raise ValueError("Input order or chat template mismatch")
++                if calls != [min(size, len(texts) - offset) for offset in range(0, len(texts), size)]:
++                    raise ValueError("Unexpected chat batch sizes")
++                raw = [response.outputs[0].text for response in responses]
++                parsed = [op.parse_output(output) for output in raw]
++                actual = [(source, text, query, answer) for row in rows for source, text, query, answer in
++                          zip(row["source_id"], row[op.text_key], row[op.query_key], row[op.response_key])]
++                if actual != [(index, texts[index], query, answer) for index, pairs in enumerate(parsed)
++                              for query, answer in pairs]:
++                    raise ValueError("Incorrect QA mapping")
++                tokens = sum(len(response.outputs[0].token_ids) for response in responses)
++                record = dict(batch=size, trial=trial, seconds=elapsed, calls=calls, tokens=tokens,
++                              pairs=len(actual), matched=sum(map(bool, parsed)), raw=raw)
++                print(json.dumps(record, ensure_ascii=False), file=stream, flush=True)
++                print("RESULT", size, trial, elapsed, tokens, len(actual), record["matched"], flush=True)
++            print("MEDIAN", size, statistics.median(durations), flush=True)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--model", required=True)
++    parser.add_argument("--input", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--rounds", type=int, default=3)
++    parser.add_argument("--batches", type=int, nargs="+", choices=[1, 8, 16], default=[1, 8, 16])
++    benchmark(parser.parse_args())
+\ No newline at end of file
+diff --git a/tools/benchmark/generate_qa_from_text_samples.txt b/tools/benchmark/generate_qa_from_text_samples.txt
+new file mode 100644
+index 000000000..6b5bdd043
+--- /dev/null
++++ b/tools/benchmark/generate_qa_from_text_samples.txt
+@@ -0,0 +1,32 @@
++蒙古国的首都是乌兰巴托，冰岛的首都是雷克雅未克。
++四大名著是指《水浒传》《三国演义》《西游记》《红楼梦》四部长篇小说，作者分别是施耐庵、罗贯中、吴承恩、曹雪芹。
++长江发源于青藏高原，流经上海市注入东海，全长约6300千米。
++北京于2008年举办夏季奥运会，又于2022年举办冬季奥运会。
++地球是太阳系中距离太阳第三近的行星，月球是地球唯一的天然卫星。
++《史记》由西汉史学家司马迁撰写，是中国第一部纪传体通史。
++水在标准大气压下的凝固点是0摄氏度，沸点是100摄氏度。
++法国的首都是巴黎，意大利的首都是罗马。
++图书馆每周一闭馆，周二至周日开放时间为上午九点至下午五点。
++本次列车从南京南站出发，经停常州北站，终点站为上海虹桥站。
++展览分为绘画和雕塑两个展区，绘画展区在一楼，雕塑展区在二楼。
++校运会原定于五月十日举办，因雨延期至五月十二日，地点仍为东操场。
++社区服务中心提供打印和复印服务，打印每页五角，复印每页三角。
++小明购买了两本笔记本和一支钢笔，每本笔记本八元，钢笔十二元。
++公园共有三个入口，其中北门和东门允许自行车进入，南门仅供行人通行。
++会议报名截止日期为六月一日，参会者需提供姓名、单位和电子邮箱。
++杭州西湖位于浙江省杭州市，苏堤和白堤是西湖的著名景观。
++太阳系有八颗行星，其中木星体积最大，水星距离太阳最近。
++光在真空中的传播速度约为每秒三十万千米，声音不能在真空中传播。
++一公里等于一千米，一米等于一百厘米，一厘米等于十毫米。
++三角形有三条边，在欧氏平面中，三角形三个内角之和为180度。
++唐代诗人李白写过《静夜思》，杜甫写过《春望》。
++京杭大运河北起北京，南至杭州，是中国古代重要的水运通道。
++澳大利亚的首都是堪培拉，加拿大的首都是渥太华。
++博物馆提供中文和英文讲解，中文讲解每天两场，英文讲解每天一场。
++游泳馆设有深水区和浅水区，浅水区水深一米，深水区水深两米。
++商店营业时间为早上八点至晚上十点，节假日照常营业。
++学校合唱团每周三下午排练，排练地点为艺术楼三层音乐教室。
++机场大巴每半小时发一班，首班车早上六点出发，末班车晚上九点出发。
++仓库将商品分为食品、服装和文具三类，分别存放在甲区、乙区和丙区。
++本次比赛采用三局两胜制，每局先得十一分且领先至少两分的一方获胜。
++市民可在服务窗口或网上申请借阅证，首次办理免费，补办需要十元。
+\ No newline at end of file

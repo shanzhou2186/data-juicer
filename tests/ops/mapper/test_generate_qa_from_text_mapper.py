@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from loguru import logger
 
@@ -64,6 +66,42 @@ class GenerateQAFromTextMapperTest(DataJuicerTestCaseBase):
     #     self._run_op(enable_vllm=True,
     #                  model_params=model_params,
     #                  sampling_params=sampling_params)
+
+
+class VllmBatchTest(unittest.TestCase):
+    def run_batch(self, replies, **options):
+        module = 'data_juicer.ops.mapper.generate_qa_from_text_mapper'
+        model = Mock()
+        model.chat.side_effect = [
+            [SimpleNamespace(outputs=[SimpleNamespace(text=text)]) for text in group]
+            for group in replies
+        ]
+        with patch(module + '.vllm', Mock()), patch(module + '.get_model', return_value=(model, None)):
+            op = GenerateQAFromTextMapper(hf_model='test-model', enable_vllm=True,
+                                          sampling_params={'max_tokens': 200}, **options)
+            rows = op.process_batched({'text': ['a', 'b', 'c'], 'id': [1, 2, 3]})
+        return model.chat.call_args_list, rows, op
+
+    def test_batch_tail_and_mapping(self):
+        replies = [['Human: A Assistant: X Human: B Assistant: Y', 'none'], ['Human: C Assistant: Z']]
+        calls, rows, op = self.run_batch(replies, vllm_batch_size=2)
+        self.assertEqual(calls[0].args[0], [[{'role': 'user', 'content': text}] for text in 'ab'])
+        self.assertEqual(calls[1].args[0], [{'role': 'user', 'content': 'c'}])
+        self.assertEqual(rows['id'], [1, 1, 3])
+        self.assertEqual(rows[op.query_key], ['A', 'B', 'C'])
+        self.assertEqual(rows[op.response_key], ['X', 'Y', 'Z'])
+        self.assertEqual(self.run_batch(replies, vllm_batch_size=2, max_num=1)[1]['id'], [1, 3])
+
+    def test_default_serial(self):
+        calls, rows, op = self.run_batch([['Human: A Assistant: X']] * 3)
+        self.assertEqual([call.args[0][0]['content'] for call in calls], list('abc'))
+        self.assertEqual(rows['id'], [1, 2, 3])
+
+    def test_invalid_batch(self):
+        with self.assertRaisesRegex(ValueError, 'positive'):
+            self.run_batch([], vllm_batch_size=0)
+        with self.assertRaisesRegex(ValueError, 'response count'):
+            self.run_batch([['none']], vllm_batch_size=2)
 
 
 class ParseOutputTest(DataJuicerTestCaseBase):
