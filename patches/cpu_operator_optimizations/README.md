@@ -1,9 +1,9 @@
 # CPU 算子优化 Patch 交付说明
 
-> `experiment/cpu-operator-optimizations` 分支已应用全部 10 个补丁，请直接按 [AMX 使用说明](AMX_USAGE.md) 准备依赖和模型并运行测试。YOLO11n 请从[测试指南](YOLO_APPLY_PATCH_ZH.md)第 2 节开始，无需重复应用补丁。下方应用步骤仅供从干净基线复现时使用。04 和 05 的本机默认路径已改为相对当前用户主目录。
+> `experiment/cpu-operator-optimizations` 分支已应用全部 11 个补丁，请直接按 [AMX 使用说明](AMX_USAGE.md) 准备依赖和模型并运行测试。[YOLO11n](YOLO_APPLY_PATCH_ZH.md) 和 [RAM++](RAM_APPLY_PATCH_ZH.md) 请从各自测试指南第 2 节开始，无需重复应用补丁。下方应用步骤仅供从干净基线复现时使用。04 和 05 的本机默认路径已改为相对当前用户主目录。
 
 基准 commit：`09178e1e0ac76cfbfe11232d66244e1ccc5add6f`。
-生成日期：2026-11-06；更新日期：2026-12-30（新增 YOLO11n）。
+生成日期：2026-11-06；更新日期：2026-12-30（新增 YOLO11n 和 RAM++）。
 这些 patch 是普通 Git diff，请使用 `git apply`。
 
 各 benchmark 的默认 AMX 行为、启用方式和库依赖，见 [AMX 使用说明](AMX_USAGE.md)。
@@ -19,8 +19,8 @@
 | `05-vggt.patch` / VGGT | 新增 Torch CPU FP32 baseline 和显式 FP16 autocast 测试；包装原模型输出头、复用几何函数；提供帧缓存、计时及输出差异比较，不包含 OpenVINO 后端 | 否 | 仅在 benchmark 中通过 `--precision f16` 启用 FP16；原生产 Mapper 不自动接入 |
 | `06-mmpose.patch` / MMPose | 增加 OpenVINO CPU FP32/BF16/FP16、数据集元信息与预处理流程缓存、样本内批量推理及尾批处理；提供 26 组性能与输出对照 | 是，修改 `image_mmpose_mapper`，新增 CPU 适配器 | 默认仍优先 CUDA。显式设置 `accelerator: cpu` 后可单独开启 `cache_preprocessing: true`；`backend: openvino` 默认 FP32，`inference_batch_size` 默认 1 |
 
-这 10 份 patch 不只是 AMX 使用说明，也包含可执行的适配和测试代码。
-DeepCalib、DWPose、MMPose、YOLO11n 已接入生产源码，但需显式选择优化路径；MoGe、VDA、VGGT、SAM 3D Body、WiLoR、HaWoR
+这 11 份 patch 不只是 AMX 使用说明，也包含可执行的适配和测试代码。
+DeepCalib、DWPose、MMPose、YOLO11n、RAM++ 已接入生产源码，但需显式选择优化路径；MoGe、VDA、VGGT、SAM 3D Body、WiLoR、HaWoR
 的优化目前仅在 benchmark 中生效。若要在生产任务中使用后六者的优化，
 仍需将相应适配器及后端/精度配置接入原算子，并验证完整流程和输出质量。
 
@@ -47,6 +47,8 @@ DeepCalib、DWPose、MMPose、YOLO11n 已接入生产源码，但需显式选择
 
 
 `10-image-detection-yolo.patch` 可独立应用，修改 `image_detection_yolo_mapper` 和测试，新增 [Benchmark](../../tools/benchmark/image_detection_yolo_benchmark.py) 和[英文说明](../../tools/benchmark/image_detection_yolo_benchmark.md)。通过 `cpu_backend` 选择 PyTorch 或 OpenVINO，通过 `cpu_precision` 选择 FP32、FP16 或 BF16，`cpu_batch_size` 控制样本内同尺寸图片的批量大小。详见[补丁应用与测试指南](YOLO_APPLY_PATCH_ZH.md)和[8 核优化报告](YOLO_CPU_REPORT_ZH.md)。
+
+`11-image-tagging.patch` 可独立应用，修改 `image_tagging_mapper` 和测试，新增 [Benchmark](../../tools/benchmark/image_tagging_benchmark.py) 和[英文说明](../../tools/benchmark/image_tagging_benchmark.md)。用 `cpu_backend` 选择 PyTorch 或 OpenVINO，`cpu_precision` 选择 FP32、FP16 或 BF16，`cpu_batch_size` 设置样本内批量。详见[应用与测试指南](RAM_APPLY_PATCH_ZH.md)和[32 核优化报告](RAM_CPU_REPORT_ZH.md)。
 
 ## 如何应用 Patch
 
@@ -79,6 +81,8 @@ git apply --check "$BUNDLE/09-hawor.patch"
 git apply "$BUNDLE/09-hawor.patch"
 git apply --check "$BUNDLE/10-image-detection-yolo.patch"
 git apply "$BUNDLE/10-image-detection-yolo.patch"
+git apply --check "$BUNDLE/11-image-tagging.patch"
+git apply "$BUNDLE/11-image-tagging.patch"
 git diff --stat
 git ls-files --others --exclude-standard
 ```
@@ -138,6 +142,7 @@ Data-Juicer 选择 CPU，前提是模型和 MMDeploy 部署后端支持 CPU 推�
 如已应用全部 patch，按逆序撤销，最后撤销 01；若只应用了部分 patch，仅执行对应命令：
 
 ```bash
+git apply -R --check "$BUNDLE/11-image-tagging.patch"
 git apply -R --check "$BUNDLE/10-image-detection-yolo.patch"
 git apply -R "$BUNDLE/10-image-detection-yolo.patch"
 git apply -R --check "$BUNDLE/09-hawor.patch"

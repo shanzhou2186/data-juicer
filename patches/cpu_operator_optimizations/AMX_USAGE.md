@@ -459,3 +459,9 @@ YOLO11n 单独使用 CPU 0–7，不纳入前面的 32 核汇总。100 张同尺
 
 本分支已应用补丁，参见[测试指南](YOLO_APPLY_PATCH_ZH.md)、[优化报告](YOLO_CPU_REPORT_ZH.md)和[AMX 对照命令](../../tools/benchmark/image_detection_yolo_benchmark.md#amx-comparison)。
 
+## 11. 图像标签生成（RAM++，32 核）
+
+100 张图片组成一个样本，原始 PyTorch FP32 为 5.675 张/秒。批量 8 时，PyTorch FP16 为 15.265 张/秒，OpenVINO FP16 为 37.049 张/秒。后者相对原版的 **6.53×** 包含标签加权重构、批量、精度和后端变化。单独对照 OpenVINO FP16 批量 8，允许 AMX 时的吞吐量为限制到 AVX-512 FP16 时的 **4.25 倍**。
+
+本分支已应用补丁，参见[测试指南](RAM_APPLY_PATCH_ZH.md)和[优化报告](RAM_CPU_REPORT_ZH.md)。单图样本请设置 `cpu_batch_size: 1`。
+

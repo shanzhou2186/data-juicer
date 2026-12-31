@@ -62,6 +62,33 @@ class ImageTaggingMapperTest(DataJuicerTestCaseBase):
         op = ImageTaggingMapper()
         self._run_image_tagging_mapper(op, ds_list, tgt_list)
 
+    def test_cpu_options(self):
+        for options in ({'cpu_backend': 'invalid'}, {'cpu_precision': 'int8'}, {'cpu_batch_size': 0},
+                        {'cpu_precision': 'fp16', 'accelerator': 'cuda'}):
+            with self.assertRaises(ValueError):
+                ImageTaggingMapper(**options)
+
+    def _check_cpu_batch(self, backend):
+        paths = [self.img1_path, self.img2_path, self.img3_path, self.img1_path, self.img2_path]
+        original = ImageTaggingMapper(accelerator='cpu')
+        expected = original.process_single({'images': paths, Fields.meta: {}})[Fields.meta][MetaKeys.image_tags]
+        op = ImageTaggingMapper(tag_field_name='tags', cpu_backend=backend, cpu_batch_size=2)
+        self.assertEqual(op.accelerator, 'cpu')
+        for images in (paths, paths[:1]):
+            sample = op.process_single({'images': images, Fields.meta: {}})
+            self.assertEqual([tags.tolist() for tags in sample[Fields.meta]['tags']],
+                             [tags.tolist() for tags in expected[:len(images)]])
+
+    def test_cpu_batch(self):
+        self._check_cpu_batch('pytorch')
+
+    def test_openvino_batch(self):
+        from importlib.util import find_spec
+
+        if find_spec('openvino') is None:
+            self.skipTest('OpenVINO is optional')
+        self._check_cpu_batch('openvino')
+
     def test_no_images(self):
         ds_list = [{
             'images': []

@@ -1,0 +1,368 @@
+diff --git a/data_juicer/ops/mapper/image_tagging_mapper.py b/data_juicer/ops/mapper/image_tagging_mapper.py
+index f8f2aa484..25ae00727 100644
+--- a/data_juicer/ops/mapper/image_tagging_mapper.py
++++ b/data_juicer/ops/mapper/image_tagging_mapper.py
+@@ -1,4 +1,5 @@
+ from collections import Counter
++from typing import Optional
+ 
+ import numpy as np
+ 
+@@ -13,6 +14,56 @@ from ..op_fusion import LOADED_IMAGES
+ OP_NAME = "image_tagging_mapper"
+ 
+ 
++def _tag_logits(model):
++    class TagLogits(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.visual_encoder = model.visual_encoder
++            self.image_proj = model.image_proj
++            self.wordvec_proj = model.wordvec_proj
++            self.tagging_head = model.tagging_head
++            self.fc = model.fc
++            self.register_buffer("descriptions", model.label_embed.detach().view(model.num_class, -1, 512))
++            self.register_buffer("scale", model.reweight_scale.detach().exp())
++
++        def forward(self, images):
++            features = self.image_proj(self.visual_encoder(images))
++            pooled = features[:, 0, :]
++            pooled = pooled / pooled.norm(dim=-1, keepdim=True)
++            scores = (self.scale * pooled) @ self.descriptions.flatten(0, 1).t()
++            weights = scores.reshape(-1, *self.descriptions.shape[:2]).softmax(dim=-1)
++            labels = torch.bmm(weights.transpose(0, 1), self.descriptions).transpose(0, 1)
++            embeddings = self.wordvec_proj(labels).relu()
++            hidden = self.tagging_head(
++                encoder_embeds=embeddings,
++                encoder_hidden_states=features,
++                encoder_attention_mask=torch.ones(features.shape[:2], dtype=torch.long, device=images.device),
++                return_dict=False,
++                mode="tagging",
++            )[0]
++            return self.fc(hidden).squeeze(-1)
++
++    return TagLogits().eval()
++
++
++def _compile_openvino(network, precision, batch_size):
++    import openvino as ov
++
++    example = torch.zeros(batch_size, 3, 384, 384)
++    graph = ov.convert_model(network, example_input=example, input=list(example.shape))
++    hint = {"fp32": "f32", "fp16": "f16", "bf16": "bf16"}[precision]
++    config = {
++        "INFERENCE_PRECISION_HINT": hint,
++        "INFERENCE_NUM_THREADS": torch.get_num_threads(),
++        "NUM_STREAMS": 1,
++        "ENABLE_CPU_PINNING": False,
++    }
++    compiled = ov.Core().compile_model(graph, "CPU", config)
++    if compiled.get_property("INFERENCE_PRECISION_HINT") != getattr(ov.Type, hint):
++        raise RuntimeError(f"OpenVINO CPU did not accept {precision}")
++    return compiled
++
++
+ @TAGGING_OPS.register_module(OP_NAME)
+ @UNFORKABLE.register_module(OP_NAME)
+ @OPERATORS.register_module(OP_NAME)
+@@ -29,14 +80,39 @@ class ImageTaggingMapper(Mapper):
+ 
+     _accelerator = "cuda"
+ 
+-    def __init__(self, tag_field_name: str = MetaKeys.image_tags, *args, **kwargs):
++    def __init__(
++        self,
++        tag_field_name: str = MetaKeys.image_tags,
++        *args,
++        cpu_backend: Optional[str] = None,
++        cpu_precision: Optional[str] = None,
++        cpu_batch_size: int = 1,
++        **kwargs,
++    ):
+         """
+         Initialization method.
+         :param tag_field_name: the field name to store the tags. It's
+             "image_tags" in default.
++        :param cpu_backend: 'pytorch' or 'openvino'. Omit CPU options for the original path.
++        :param cpu_precision: 'fp32' (default), 'fp16' or 'bf16'. Precision alone selects PyTorch.
++        :param cpu_batch_size: Images per CPU forward within one sample.
+         :param args: extra args
+         :param kwargs: extra args
+         """
++        if cpu_backend not in (None, "pytorch", "openvino"):
++            raise ValueError("cpu_backend must be pytorch or openvino")
++        if cpu_precision not in (None, "fp32", "fp16", "bf16"):
++            raise ValueError("cpu_precision must be fp32, fp16 or bf16")
++        if not isinstance(cpu_batch_size, int) or cpu_batch_size < 1:
++            raise ValueError("cpu_batch_size must be a positive integer")
++        if cpu_backend or cpu_precision or cpu_batch_size != 1:
++            if kwargs.get("accelerator") not in (None, "cpu"):
++                raise ValueError("CPU optimizations require accelerator='cpu'")
++            kwargs["accelerator"] = "cpu"
++            cpu_backend = cpu_backend or "pytorch"
++        self.cpu_backend = cpu_backend
++        self.cpu_precision = cpu_precision or "fp32"
++        self.cpu_batch_size = cpu_batch_size
+         kwargs["memory"] = "9GB" if kwargs.get("memory", 0) == 0 else kwargs["memory"]
+         super().__init__(*args, **kwargs)
+         LazyLoader.check_packages(
+@@ -48,6 +124,32 @@ class ImageTaggingMapper(Mapper):
+         self.transform = ram.get_transform(image_size=384)
+         self.tag_field_name = tag_field_name
+ 
++    def _cpu_tags(self, model, images, keys):
++        if not hasattr(model, "_dj_tag_predictor"):
++            network = _tag_logits(model)
++            if self.cpu_backend == "openvino":
++                network = _compile_openvino(network, self.cpu_precision, self.cpu_batch_size)
++            model._dj_tag_predictor = network
++        dtype = torch.float16 if self.cpu_precision == "fp16" else torch.bfloat16
++        autocast = self.cpu_backend == "pytorch" and self.cpu_precision != "fp32"
++        tags = []
++        with torch.no_grad(), torch.autocast("cpu", dtype=dtype, enabled=autocast):
++            for start in range(0, len(keys), self.cpu_batch_size):
++                batch = keys[start : start + self.cpu_batch_size]
++                inputs = torch.stack([self.transform(images[key]) for key in batch])
++                if self.cpu_backend == "openvino":
++                    if len(batch) < self.cpu_batch_size:
++                        padding = inputs[-1:].expand(self.cpu_batch_size - len(batch), -1, -1, -1)
++                        inputs = torch.cat((inputs, padding))
++                    output = model._dj_tag_predictor(inputs.numpy(), share_inputs=True)[0]
++                    logits = torch.from_numpy(output[: len(batch)])
++                else:
++                    logits = model._dj_tag_predictor(inputs)
++                selected = (logits.float().sigmoid() > model.class_threshold).numpy()
++                selected[:, model.delete_tag_index] = False
++                tags.extend(" | ".join(model.tag_list[row]) for row in selected)
++        return tags
++
+     def process_single(self, sample, rank=None, context=False):
+         # check if it's generated already
+         if self.tag_field_name in sample[Fields.meta]:
+@@ -65,15 +167,19 @@ class ImageTaggingMapper(Mapper):
+         )
+ 
+         model = get_model(self.model_key, rank, self.use_cuda())
+-        image_tags = []
+-        for _, value in enumerate(loaded_image_keys):
+-            image = images[value]
+-
+-            image_tensor = torch.unsqueeze(self.transform(image), dim=0).to(next(model.parameters()).device)
+-            with torch.no_grad():
+-                tags, _ = model.generate_tag(image_tensor)
++        if self.cpu_backend:
++            predictions = self._cpu_tags(model, images, loaded_image_keys)
++        else:
++            predictions = []
++            for key in loaded_image_keys:
++                image_tensor = torch.unsqueeze(self.transform(images[key]), dim=0).to(next(model.parameters()).device)
++                with torch.no_grad():
++                    tags, _ = model.generate_tag(image_tensor)
++                predictions.append(tags[0])
+ 
+-            words = [word.strip() for word in tags[0].split("|")]
++        image_tags = []
++        for prediction in predictions:
++            words = [word.strip() for word in prediction.split("|")]
+             word_count = Counter(words)
+             sorted_word_list = [item for item, _ in word_count.most_common()]
+             image_tags.append(np.array(sorted_word_list, dtype=np.str_))
+diff --git a/tests/ops/mapper/test_image_tagging_mapper.py b/tests/ops/mapper/test_image_tagging_mapper.py
+index 8fab11c3f..0b9f078b3 100644
+--- a/tests/ops/mapper/test_image_tagging_mapper.py
++++ b/tests/ops/mapper/test_image_tagging_mapper.py
+@@ -62,6 +62,33 @@ class ImageTaggingMapperTest(DataJuicerTestCaseBase):
+         op = ImageTaggingMapper()
+         self._run_image_tagging_mapper(op, ds_list, tgt_list)
+ 
++    def test_cpu_options(self):
++        for options in ({'cpu_backend': 'invalid'}, {'cpu_precision': 'int8'}, {'cpu_batch_size': 0},
++                        {'cpu_precision': 'fp16', 'accelerator': 'cuda'}):
++            with self.assertRaises(ValueError):
++                ImageTaggingMapper(**options)
++
++    def _check_cpu_batch(self, backend):
++        paths = [self.img1_path, self.img2_path, self.img3_path, self.img1_path, self.img2_path]
++        original = ImageTaggingMapper(accelerator='cpu')
++        expected = original.process_single({'images': paths, Fields.meta: {}})[Fields.meta][MetaKeys.image_tags]
++        op = ImageTaggingMapper(tag_field_name='tags', cpu_backend=backend, cpu_batch_size=2)
++        self.assertEqual(op.accelerator, 'cpu')
++        for images in (paths, paths[:1]):
++            sample = op.process_single({'images': images, Fields.meta: {}})
++            self.assertEqual([tags.tolist() for tags in sample[Fields.meta]['tags']],
++                             [tags.tolist() for tags in expected[:len(images)]])
++
++    def test_cpu_batch(self):
++        self._check_cpu_batch('pytorch')
++
++    def test_openvino_batch(self):
++        from importlib.util import find_spec
++
++        if find_spec('openvino') is None:
++            self.skipTest('OpenVINO is optional')
++        self._check_cpu_batch('openvino')
++
+     def test_no_images(self):
+         ds_list = [{
+             'images': []
+diff --git a/tools/benchmark/image_tagging_benchmark.md b/tools/benchmark/image_tagging_benchmark.md
+new file mode 100644
+index 000000000..26e33933c
+--- /dev/null
++++ b/tools/benchmark/image_tagging_benchmark.md
+@@ -0,0 +1,39 @@
++# RAM++ CPU image tagging
++
++Use the original RAM++ Swin-L checkpoint and the RAM revision pinned in the Mapper.
++Tested on Linux with Python 3.11, torch 2.8.0+cpu, torchvision 0.23.0+cpu,
++transformers 4.37.2, datasets 3.6.0, huggingface-hub 0.36.0, timm 0.4.12,
++fairscale 0.4.4 and optional openvino 2026.4.1. Cache bert-base-uncased for RAM initialization.
++
++```yaml
++process:
++  - image_tagging_mapper:
++      accelerator: cpu
++      cpu_backend: openvino
++      cpu_precision: fp16
++      cpu_batch_size: 8
++```
++
++Omit CPU options to preserve the original path. With accelerator set to CPU only,
++the baseline is sequential PyTorch FP32. Optimized backends: pytorch (autocast)
++and openvino (CPU precision hint). Select fp32, fp16 or bf16. Backend alone defaults
++to fp32; precision alone selects pytorch. Batch size defaults to 1. Only images in
++one sample are grouped. Use 1 for single-image samples: Swin tracing captures the
++batch dimension, so OpenVINO pads short batches and discards the extra predictions.
++The optimized network uses batched matrix multiplication for label reweighting.
++Thresholds, excluded labels and output ordering follow RAM++.
++
++```bash
++OMP_NUM_THREADS=32 CUDA_VISIBLE_DEVICES=-1 numactl -C 0-31 --membind=0 \
++  python -m tools.benchmark.image_tagging_benchmark /path/to/images/*.jpg \
++  --backend both --precision all --threads 32 --batch 8 --rounds 5 --report ram.json
++```
++
++Use a new report path. The original FP32 path always runs first. Select
++`--baseline-only` or `--backend pytorch` / `--backend openvino` and `--precision fp16`
++to narrow the comparison. Batch 1 and the specified batch are measured. Each run
++creates a fresh sample with all paths. First pass excludes Mapper construction but
++includes lazy initialization. After another warmup, throughput uses median wall time
++from image loading through metadata creation. JSON includes the last round's ordered
++tags, exact image count, mean per-image set Jaccard (both empty = 1), and aggregate
++missing/extra tags relative to FP32. These are not ground-truth accuracy metrics.
+\ No newline at end of file
+diff --git a/tools/benchmark/image_tagging_benchmark.py b/tools/benchmark/image_tagging_benchmark.py
+new file mode 100644
+index 000000000..778ca3b32
+--- /dev/null
++++ b/tools/benchmark/image_tagging_benchmark.py
+@@ -0,0 +1,108 @@
++"""Benchmark RAM++ image tagging against the original CPU FP32 Mapper."""
++
++import argparse
++import gc
++import json
++import os
++import statistics
++import time
++from pathlib import Path
++
++import torch
++
++from data_juicer.ops.mapper.image_tagging_mapper import ImageTaggingMapper
++from data_juicer.utils.constant import Fields
++from data_juicer.utils.model_utils import MODEL_ZOO, get_model
++
++
++def compare(reference, predictions):
++    exact = missing = extra = 0
++    similarities = []
++    for expected, actual in zip(reference, predictions):
++        exact += expected == actual
++        expected_set = set(expected) - {""}
++        actual_set = set(actual) - {""}
++        missing += len(expected_set - actual_set)
++        extra += len(actual_set - expected_set)
++        union = expected_set | actual_set
++        similarities.append(len(expected_set & actual_set) / len(union) if union else 1.0)
++    return {"exact_images": exact, "mean_jaccard": statistics.mean(similarities), "missing": missing, "extra": extra}
++
++
++def benchmark(args, **options):
++    mapper = ImageTaggingMapper(accelerator="cpu", **options)
++
++    def run():
++        sample = {mapper.image_key: args.images, Fields.meta: {}}
++        return mapper.process_single(sample)[Fields.meta][mapper.tag_field_name]
++
++    start = time.perf_counter()
++    run()
++    first_pass = time.perf_counter() - start
++    model = get_model(mapper.model_key)
++    param = next(model.parameters())
++    if param.device.type != "cpu" or param.dtype != torch.float32 or model.training:
++        raise RuntimeError("Expected CPU FP32 weights in eval mode")
++    run()
++    seconds = []
++    for _ in range(args.rounds):
++        start = time.perf_counter()
++        output = run()
++        seconds.append(time.perf_counter() - start)
++        if len(output) != len(args.images) or torch.get_num_threads() != args.threads:
++            raise RuntimeError("Unexpected image count or thread count")
++    if mapper.cpu_backend == "openvino":
++        if model._dj_tag_predictor.get_property("INFERENCE_NUM_THREADS") != args.threads:
++            raise RuntimeError("Unexpected OpenVINO CPU thread count")
++    MODEL_ZOO.pop(mapper.model_key, None)
++    return {
++        "first_pass_seconds": first_pass,
++        "seconds": seconds,
++        "images_per_second": len(args.images) / statistics.median(seconds),
++        "tags": [tags.tolist() for tags in output],
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("images", nargs="+")
++    parser.add_argument("--threads", type=int, default=min(32, len(os.sched_getaffinity(0))))
++    parser.add_argument("--rounds", type=int, default=5)
++    parser.add_argument("--backend", choices=["pytorch", "openvino", "both"], default="pytorch")
++    parser.add_argument("--batch", type=int, default=8)
++    parser.add_argument("--precision", choices=["fp32", "bf16", "fp16", "all"], default="all")
++    parser.add_argument("--baseline-only", action="store_true")
++    parser.add_argument("--report", type=Path)
++    args = parser.parse_args()
++    if min(args.threads, args.rounds, args.batch) < 1:
++        parser.error("threads, rounds and batch must be positive")
++    if args.report and args.report.exists():
++        parser.error("Report already exists")
++    torch.set_num_threads(args.threads)
++    backends = ["pytorch", "openvino"] if args.backend == "both" else [args.backend]
++    precisions = ["fp32", "bf16", "fp16"] if args.precision == "all" else [args.precision]
++    result = {"torch": torch.__version__, "options": vars(args), "cpus": sorted(os.sched_getaffinity(0))}
++    if not args.baseline_only and "openvino" in backends:
++        import openvino as ov
++
++        result["openvino"] = ov.__version__
++    reference = benchmark(args)
++    result["original_fp32"] = reference
++    print("original_fp32", reference["images_per_second"], "images/s", flush=True)
++    for backend in ([] if args.baseline_only else backends):
++        for precision in precisions:
++            for batch in dict.fromkeys([1, args.batch]):
++                gc.collect()
++                name = f"{backend}_{precision}_batch{batch}"
++                stats = benchmark(args, cpu_backend=backend, cpu_precision=precision, cpu_batch_size=batch)
++                stats["speedup"] = stats["images_per_second"] / reference["images_per_second"]
++                stats.update(compare(reference["tags"], stats["tags"]))
++                result[name] = stats
++                print(name, {key: value for key, value in stats.items() if key not in ("seconds", "tags")}, flush=True)
++    if args.report:
++        with args.report.open("x") as stream:
++            json.dump(result, stream, default=str, indent=2)
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
